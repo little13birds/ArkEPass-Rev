@@ -1,0 +1,374 @@
+--- /dev/null
++++ b/src/render/wallpaper_grid.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct {
++    unsigned columns, rows;
++    unsigned center;
++    float tilt_deg;
++    bool rotated_clockwise;
++} wallpaper_grid_t;
++
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "attitude.h"
++#include "sensor.h"
++
++typedef struct {
++    imu_sensor_t sensor;
++    attitude_t attitude;
++    bool online, has_filter;
++    uint64_t last_sample_ms, next_probe_ms;
++    float filtered_x, filtered_y;
++    unsigned x, y;
++} wallpaper_grid_state_t;
++
++unsigned wallpaper_grid_sample(wallpaper_grid_state_t *state, const wallpaper_grid_t *grid,
++                               uint64_t now);
++#endif
+--- /dev/null
++++ b/src/render/wallpaper_grid.c
+@@ -0,0 +1,63 @@
++#include "render/wallpaper_grid.h"
++
++#include <math.h>
++
++static vec3_t to_board(vec3_t value)
++{
++    return (vec3_t){-value.y, value.x, value.z};
++}
++
++static unsigned pick_axis(float value, unsigned cells, unsigned current)
++{
++    float target = (value + 1.0f) * 0.5f * (float)(cells - 1);
++    return fabsf(target - current) > 0.68f ? (unsigned)lroundf(target) : current;
++}
++
++unsigned wallpaper_grid_sample(wallpaper_grid_state_t *state, const wallpaper_grid_t *grid,
++                               uint64_t now)
++{
++    if (!state->online) {
++        if (now < state->next_probe_ms)
++            return grid->center;
++        state->next_probe_ms = now + 1500;
++        if (!imu_sensor_open(&state->sensor))
++            return grid->center;
++        state->online = true;
++        state->last_sample_ms = 0;
++        state->has_filter = false;
++        state->x = grid->center % grid->columns;
++        state->y = grid->center / grid->columns;
++        attitude_reset(&state->attitude);
++    }
++
++    vec3_t accel, gyro;
++    if (!imu_sensor_read(&state->sensor, &accel, &gyro)) {
++        imu_sensor_close(&state->sensor);
++        state->online = false;
++        state->next_probe_ms = now + 1500;
++        return grid->center;
++    }
++
++    float dt = state->last_sample_ms ? (float)(now - state->last_sample_ms) / 1000.0f : 0.0f;
++    state->last_sample_ms = now;
++    attitude_update(&state->attitude, to_board(accel), to_board(gyro), dt);
++    if (!state->attitude.ready)
++        return grid->center;
++
++    /* Match the standalone viewer's lowest automatic recentering speed. */
++    attitude_recenter_step(&state->attitude, 0.25f, fminf(dt, 0.1f));
++    quat_t pose = attitude_relative(&state->attitude);
++    vec3_t eye = quat_rotate(quat_conjugate(pose), (vec3_t){0, 0, 1});
++    float span = fmaxf(0.05f, sinf(grid->tilt_deg * 0.0174532925f));
++    float x = (grid->rotated_clockwise ? -eye.y : eye.x) / span;
++    float y = (grid->rotated_clockwise ? -eye.x : -eye.y) / span;
++    x = fminf(1.0f, fmaxf(-1.0f, x));
++    y = fminf(1.0f, fmaxf(-1.0f, y));
++    float blend = state->has_filter ? 0.40f : 1.0f;
++    state->filtered_x += blend * (x - state->filtered_x);
++    state->filtered_y += blend * (y - state->filtered_y);
++    state->has_filter = true;
++    state->x = pick_axis(state->filtered_x, grid->columns, state->x);
++    state->y = pick_axis(state->filtered_y, grid->rows, state->y);
++    return state->y * grid->columns + state->x;
++}
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -272,12 +272,16 @@
+   if(PASSPORT_AUDIO_APP_SOURCE AND PASSPORT_FAAD_BUILD)
+     set(audio_source "${PASSPORT_AUDIO_APP_SOURCE}/sonix_music/src/audio")
+     target_sources(${name} PRIVATE
++      src/render/wallpaper_grid.c
++      "${PASSPORT_AUDIO_APP_SOURCE}/imu_cube/src/attitude.c"
++      "${PASSPORT_AUDIO_APP_SOURCE}/imu_cube/src/sensor.c"
+       "${PASSPORT_AUDIO_APP_SOURCE}/video_player/src/player/video_audio.c"
+       "${audio_source}/aac_m4a.c"
+       "${audio_source}/gain.c")
+     target_include_directories(${name} PRIVATE
+       "${PASSPORT_AUDIO_APP_SOURCE}/video_player/src/player"
+-      "${audio_source}" "${PASSPORT_FAAD_BUILD}/include")
++      "${audio_source}" "${PASSPORT_FAAD_BUILD}/include"
++      "${PASSPORT_AUDIO_APP_SOURCE}/imu_cube/src")
+     find_library(PASSPORT_TINYALSA tinyalsa REQUIRED)
+     target_link_libraries(${name} "${PASSPORT_FAAD_BUILD}/libfaad_fixed.a" ${PASSPORT_TINYALSA} m)
+     target_compile_definitions(${name} PRIVATE EPASS_WALLPAPER_AUDIO)
+--- a/src/prts/prts.h
++++ b/src/prts/prts.h
+@@ -9,6 +9,7 @@
+ #include <utils/settings.h>
+ #include "utils/spsc_queue.h"
+ #include "ui_enums.h"
++#include "render/wallpaper_grid.h"
+ 
+ typedef enum {
+     DISPLAY_360_640 = 0,
+@@ -20,6 +21,7 @@
+     char path[128];
+     bool embedded_audio;
+     char audio_path[128];
++    wallpaper_grid_t view_grid;
+ 
+     // only valid in intro:
+     bool enabled;
+--- a/src/prts/operators.c
++++ b/src/prts/operators.c
+@@ -465,6 +465,32 @@
+             parse_log_file(prts->parse_log_f, path, "loop.audio.file unavailable; keeping the video silent",
+                            PARSE_LOG_WARN);
+         }
++    }
++
++    const cJSON *grid = cJSON_GetObjectItemCaseSensitive(loop, "view_grid");
++    if (cJSON_IsObject(grid)) {
++        const cJSON *columns = cJSON_GetObjectItemCaseSensitive(grid, "columns");
++        const cJSON *rows = cJSON_GetObjectItemCaseSensitive(grid, "rows");
++        const cJSON *center = cJSON_GetObjectItemCaseSensitive(grid, "center");
++        const cJSON *tilt = cJSON_GetObjectItemCaseSensitive(grid, "tilt_deg");
++        const cJSON *rotated = cJSON_GetObjectItemCaseSensitive(grid, "rotated_clockwise");
++        if (!cJSON_IsNumber(columns) || columns->valueint < 2 || columns->valueint > 64 ||
++            !cJSON_IsNumber(rows) || rows->valueint < 2 || rows->valueint > 64 ||
++            (cJSON_IsNumber(center) &&
++             (center->valueint < 0 || center->valueint >= columns->valueint * rows->valueint))) {
++            parse_log_file(prts->parse_log_f, path, "invalid loop.view_grid", PARSE_LOG_ERROR);
++            cJSON_Delete(json);
++            return -1;
++        }
++        operator->loop_video.view_grid = (wallpaper_grid_t){
++            .columns = (unsigned)columns->valueint,
++            .rows = (unsigned)rows->valueint,
++            .center = (unsigned)(cJSON_IsNumber(center) ? center->valueint :
++                         (rows->valueint / 2) * columns->valueint + columns->valueint / 2),
++            .tilt_deg = cJSON_IsNumber(tilt) && tilt->valuedouble >= 3.0 && tilt->valuedouble <= 75.0
++                       ? (float)tilt->valuedouble : 20.0f,
++            .rotated_clockwise = cJSON_IsTrue(rotated),
++        };
+     }
+ 
+     cJSON *intro = cJSON_GetObjectItem(json, "intro");
+--- a/src/prts/prts.c
++++ b/src/prts/prts.c
+@@ -89,6 +89,9 @@
+ static int play_wallpaper_video(const prts_video_t *video)
+ {
+ #ifdef EPASS_WALLPAPER_AUDIO
++    if (video->view_grid.columns)
++        return mediaplayer_play_wallpaper_grid(&g_mediaplayer, video->path, &video->view_grid,
++                                               video->audio_path[0] ? video->audio_path : NULL);
+     if (video->embedded_audio || video->audio_path[0])
+         return mediaplayer_play_wallpaper_audio(&g_mediaplayer, video->path, video->audio_path);
+ #endif
+--- a/src/render/mediaplayer.h
++++ b/src/render/mediaplayer.h
+@@ -7,6 +7,7 @@
+ #include <stdatomic.h>
+ 
+ #include "driver/drm_warpper.h"
++#include "render/wallpaper_grid.h"
+ 
+ /* native output frame size; 720 档另接受 VIDEO_LEGACY_* 旧素材(DEFE 放大) */
+ #define MEDIAPLAYER_FRAME_WIDTH   VIDEO_WIDTH
+@@ -72,6 +73,8 @@
+ #ifdef EPASS_WALLPAPER_AUDIO
+ /* An empty audio_path selects the embedded AAC track. */
+ int mediaplayer_play_wallpaper_audio(mediaplayer_t *mp, const char *video_path, const char *audio_path);
++int mediaplayer_play_wallpaper_grid(mediaplayer_t *mp, const char *video_path,
++                                   const wallpaper_grid_t *grid, const char *audio_path);
+ #endif
+ 
+ /* stop current decoding if running */
+--- a/src/render/mediaplayer.c
++++ b/src/render/mediaplayer.c
+@@ -66,6 +66,8 @@
+     bool               pacer_started;
+     unsigned int       smooth_bufs;
+ #ifdef EPASS_WALLPAPER_AUDIO
++    wallpaper_grid_t    grid;
++    wallpaper_grid_state_t grid_state;
+     vp_audio_t         *audio;
+     bool                audio_independent;
+     bool                audio_started;
+@@ -511,6 +513,10 @@
+     bool pending_flush = false;
+ #ifdef EPASS_WALLPAPER_AUDIO
+     bool first_output = true;
++    bool grid_mode = p->grid.columns != 0;
++    unsigned last_view = UINT32_MAX;
++    uint64_t next_probe = 0, next_flip = 0;
++    unsigned desired = p->grid.center;
+ #endif
+     long long next_frame_time = 0;
+     int out;
+@@ -534,6 +540,29 @@
+          * 档期 ~2 个 VE 周期(曾表现为每 GOP 一次 ~100ms 定格)。
+          */
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++        if (grid_mode) {
++            uint64_t now = get_mono_us();
++            if (now >= next_probe) {
++                desired = wallpaper_grid_sample(&p->grid_state, &p->grid, now / 1000);
++                next_probe = now + 10000;
++            }
++            if (last_view == desired || now < next_flip) {
++                usleep(8000);
++                continue;
++            }
++            struct h264_slice_hdr hdr;
++            int rc = mp_decode_au(mp, desired, &hdr);
++            if (rc == MP_DECODE_SOURCE_LOST)
++                goto source_lost;
++            if (rc != 0 || !hdr.idr)
++                goto decode_error;
++            out = h264_dpb_next_output(&p->dpb, true);
++            last_view = desired;
++            next_flip = now + 50000;
++        } else
++#endif
++        {
+         /* GOP 边界(素材回绕)先按 flush 逐帧排空 DPB */
+         if (pending_flush) {
+             out = h264_dpb_next_output(&p->dpb, true);
+@@ -593,6 +622,8 @@
+             out = h264_dpb_next_output(&p->dpb, false);
+         }
+ 
++        }
++
+         /* flush 刚排空：立即回到顶部从 sample 0 续喂，不空烧一个档期 */
+         if (out < 0)
+             continue;
+@@ -627,7 +658,10 @@
+         } else {
+             /* 无储备档：自己睡档期再上屏，与拆出 pacer 前逐字等价，
+              * 一格 capture 都不多占 */
+-            mp_pace_wait(mp, &next_frame_time);
++#ifdef EPASS_WALLPAPER_AUDIO
++            if (!grid_mode)
++#endif
++                mp_pace_wait(mp, &next_frame_time);
+             mp_reclaim_free_items(mp);
+ #ifdef EPASS_WALLPAPER_AUDIO
+             mp_wallpaper_frame_audio(p, item);
+@@ -679,6 +713,9 @@
+ #ifdef EPASS_WALLPAPER_AUDIO
+     vp_audio_close(p->audio);
+     p->audio = NULL;
++    if (p->grid_state.online)
++        imu_sensor_close(&p->grid_state.sensor);
++    p->grid_state = (wallpaper_grid_state_t){0};
+ #endif
+     /* fb_ids 在翻转链下索引翻转池,否则索引解码 cap;按对应数量回收 */
+     {
+@@ -772,7 +809,8 @@
+ }
+ 
+ /* play_video/start 的公共段：input_path 已就绪 */
+-static int mp_prepare_and_spawn(mediaplayer_t *mp, const char *audio_path)
++static int mp_prepare_and_spawn(mediaplayer_t *mp, const char *audio_path,
++                                const wallpaper_grid_t *grid)
+ {
+     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
+     char video_path[32], media_path[32];
+@@ -803,6 +841,23 @@
+         log_error("max sample %u exceeds output buffer", p->demux.max_sample_size);
+         goto error;
+     }
++
++#ifdef EPASS_WALLPAPER_AUDIO
++    p->grid = grid ? *grid : (wallpaper_grid_t){0};
++    if (grid) {
++        if (grid->columns * grid->rows != p->demux.samples_count ||
++            grid->center >= p->demux.samples_count)
++            goto error;
++        for (unsigned j = 0; j < p->demux.samples_count; ++j) {
++            if (!p->demux.samples[j].sync) {
++                log_error("wallpaper grid requires every picture to be an IDR");
++                goto error;
++            }
++        }
++    }
++#else
++    (void)grid;
++#endif
+ 
+     h264_parser_init(&p->parser);
+     if (h264_parser_parse_avcc(&p->parser, p->demux.extradata,
+@@ -871,7 +926,7 @@
+         }
+         /* 平滑储备是解码正确性预算之外的额外格，钳制之后再叠 —— 否则大内存
+          * 机型的储备会被 720 档的 cap_max 吃掉，等于白配 */
+-        p->smooth_bufs = mp_smooth_bufs();
++        p->smooth_bufs = grid ? 0 : mp_smooth_bufs();
+         if (cap_count + p->smooth_bufs > VDEC_MAX_CAP_BUFS)
+             p->smooth_bufs = VDEC_MAX_CAP_BUFS - cap_count;
+         cap_count += p->smooth_bufs;
+@@ -1000,7 +1055,8 @@
+     return -1;
+ }
+ 
+-static int mp_play(mediaplayer_t *mp, const char *file, const char *audio_path)
++static int mp_play(mediaplayer_t *mp, const char *file, const char *audio_path,
++                   const wallpaper_grid_t *grid)
+ {
+     if (!mp || !file) {
+         log_error("invalid params");
+@@ -1014,18 +1070,24 @@
+ 
+     snprintf(mp->input_path, sizeof(mp->input_path), "%s", file);
+ 
+-    return mp_prepare_and_spawn(mp, audio_path);
++    return mp_prepare_and_spawn(mp, audio_path, grid);
+ }
+ 
+ int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
+ {
+-    return mp_play(mp, file, NULL);
++    return mp_play(mp, file, NULL, NULL);
+ }
+ 
+ #ifdef EPASS_WALLPAPER_AUDIO
+ int mediaplayer_play_wallpaper_audio(mediaplayer_t *mp, const char *file, const char *audio_path)
+ {
+-    return mp_play(mp, file, audio_path);
++    return mp_play(mp, file, audio_path, NULL);
++}
++
++int mediaplayer_play_wallpaper_grid(mediaplayer_t *mp, const char *file,
++                                   const wallpaper_grid_t *grid, const char *audio_path)
++{
++    return mp_play(mp, file, audio_path, grid);
+ }
+ #endif
+ 
+@@ -1114,7 +1176,7 @@
+ 
+     snprintf(mp->input_path, sizeof(mp->input_path), "%s", mp->video_path);
+ 
+-    int ret = mp_prepare_and_spawn(mp, NULL);
++    int ret = mp_prepare_and_spawn(mp, NULL, NULL);
+     if (ret != 0) {
+         return ret;
+     }

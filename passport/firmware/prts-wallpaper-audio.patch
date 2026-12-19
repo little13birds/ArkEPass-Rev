@@ -1,0 +1,333 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f084cb3..af63990 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -269,6 +269,19 @@ function(add_epass_target name screen_define)
+     ${FREETYPE_LIBRARIES}
+     lvgl
+   )
++  if(PASSPORT_AUDIO_APP_SOURCE AND PASSPORT_FAAD_BUILD)
++    set(audio_source "${PASSPORT_AUDIO_APP_SOURCE}/sonix_music/src/audio")
++    target_sources(${name} PRIVATE
++      "${PASSPORT_AUDIO_APP_SOURCE}/video_player/src/player/video_audio.c"
++      "${audio_source}/aac_m4a.c"
++      "${audio_source}/gain.c")
++    target_include_directories(${name} PRIVATE
++      "${PASSPORT_AUDIO_APP_SOURCE}/video_player/src/player"
++      "${audio_source}" "${PASSPORT_FAAD_BUILD}/include")
++    find_library(PASSPORT_TINYALSA tinyalsa REQUIRED)
++    target_link_libraries(${name} "${PASSPORT_FAAD_BUILD}/libfaad_fixed.a" ${PASSPORT_TINYALSA} m)
++    target_compile_definitions(${name} PRIVATE EPASS_WALLPAPER_AUDIO)
++  endif()
+   # 资源拷贝：按 config.h 的 res/ 结构落到可执行文件同级
+   set(RES_OUT_DIR $<TARGET_FILE_DIR:${name}>/res)
+   add_custom_command(TARGET ${name} POST_BUILD
+diff --git a/src/prts/operators.c b/src/prts/operators.c
+index 5062d29..64ef9a9 100644
+--- a/src/prts/operators.c
++++ b/src/prts/operators.c
+@@ -446,6 +446,27 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
+         return -1;
+     }
+ 
++    /* Missing or invalid optional audio never prevents a wallpaper from loading. */
++    const cJSON *audio = cJSON_GetObjectItemCaseSensitive(loop, "audio");
++    operator->loop_video.embedded_audio = cJSON_IsTrue(audio);
++    if (cJSON_IsObject(audio)) {
++        const cJSON *entry = cJSON_GetObjectItemCaseSensitive(audio, "file");
++        const char *file = cJSON_IsString(entry) ? entry->valuestring : NULL;
++        const char *ext = file ? strrchr(file, '.') : NULL;
++        if (ext && (strcmp(ext, ".m4a") == 0 || strcmp(ext, ".mp4") == 0) &&
++            !strchr(file, '/') && !strchr(file, '\\') && file[0] != '.' &&
++            strlen(path) + 1 + strlen(file) < sizeof(operator->loop_video.audio_path) &&
++            join_path(operator->loop_video.audio_path,
++                      sizeof(operator->loop_video.audio_path), path, file) == 0 &&
++            file_exists_readable(operator->loop_video.audio_path)) {
++            /* The decoder will validate the AAC track and sample rate. */
++        } else {
++            operator->loop_video.audio_path[0] = '\0';
++            parse_log_file(prts->parse_log_f, path, "loop.audio.file unavailable; keeping the video silent",
++                           PARSE_LOG_WARN);
++        }
++    }
++
+     cJSON *intro = cJSON_GetObjectItem(json, "intro");
+     if (!intro || !cJSON_IsObject(intro)) {
+         operator->intro_video.enabled = false;
+diff --git a/src/prts/prts.c b/src/prts/prts.c
+index d6e8313..7064ce3 100644
+--- a/src/prts/prts.c
++++ b/src/prts/prts.c
+@@ -86,11 +86,20 @@ inline static int get_switch_target_index(prts_t* prts){
+ 
+ extern mediaplayer_t g_mediaplayer;
+ 
++static int play_wallpaper_video(const prts_video_t *video)
++{
++#ifdef EPASS_WALLPAPER_AUDIO
++    if (video->embedded_audio || video->audio_path[0])
++        return mediaplayer_play_wallpaper_audio(&g_mediaplayer, video->path, video->audio_path);
++#endif
++    return mediaplayer_play_video(&g_mediaplayer, video->path);
++}
++
+ static void set_video_cb(void* userdata,bool is_last){
+     log_trace("set_video_cb");
+     prts_video_t* data = (prts_video_t*)userdata;
+     mediaplayer_stop(&g_mediaplayer);
+-    if(mediaplayer_play_video(&g_mediaplayer, data->path) != 0){
++    if(play_wallpaper_video(data) != 0){
+         log_error("play_video failed: %s", data->path);
+         ui_warning(UI_WARNING_VIDEO_DECODE_ERROR);
+     }
+@@ -102,7 +111,7 @@ static void set_video_mount_layer_cb(void* userdata,bool is_last){
+     prts_video_t* data = (prts_video_t*)userdata;
+     mediaplayer_stop(&g_mediaplayer);
+     // 失败也要照常挂层：mount 是过渡编排的一环，跳过会让 overlay 卡在中段
+-    if(mediaplayer_play_video(&g_mediaplayer, data->path) != 0){
++    if(play_wallpaper_video(data) != 0){
+         log_error("play_video failed: %s", data->path);
+         ui_warning(UI_WARNING_VIDEO_DECODE_ERROR);
+     }
+diff --git a/src/prts/prts.h b/src/prts/prts.h
+index 39b422c..0b4a24d 100644
+--- a/src/prts/prts.h
++++ b/src/prts/prts.h
+@@ -18,6 +18,8 @@ typedef enum {
+ 
+ typedef struct {
+     char path[128];
++    bool embedded_audio;
++    char audio_path[128];
+ 
+     // only valid in intro:
+     bool enabled;
+diff --git a/src/render/mediaplayer.c b/src/render/mediaplayer.c
+index 038ca3c..659a2e0 100644
+--- a/src/render/mediaplayer.c
++++ b/src/render/mediaplayer.c
+@@ -34,6 +34,10 @@
+ #include "vdec/vdec_v4l2.h"
+ #include "vdec/sdrot.h"
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "video_audio.h"
++#endif
++
+ #define mp_get_now_us get_now_us
+ 
+ /* 设备后端的会话私有状态（mediaplayer_t.priv） */
+@@ -61,6 +65,14 @@ typedef struct {
+     pthread_t          pacer_thread;
+     bool               pacer_started;
+     unsigned int       smooth_bufs;
++#ifdef EPASS_WALLPAPER_AUDIO
++    vp_audio_t         *audio;
++    bool                audio_independent;
++    bool                audio_started;
++    bool                audio_boundary[VDEC_MAX_CAP_BUFS];
++    atomic_int          audio_paused;
++    atomic_uint         audio_volume;
++#endif
+ } mp_dev_priv_t;
+ 
+ // main.c 提供，按解码尺寸记录 video 层挂载几何(720 档旧素材走 DEFE 放大)
+@@ -312,6 +324,20 @@ static int mp_flip_output(mediaplayer_t *mp, int cap_slot)
+     return k;
+ }
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++static void mp_wallpaper_frame_audio(mp_dev_priv_t *p, const drm_warpper_queue_item_t *item)
++{
++    if (!p->audio)
++        return;
++    unsigned slot = ((uintptr_t)item->userdata & 0xffu) - 1u;
++    if (slot < VDEC_MAX_CAP_BUFS && p->audio_boundary[slot] &&
++        (!p->audio_independent || !p->audio_started)) {
++        vp_audio_anchor(p->audio, 0);
++        p->audio_started = true;
++    }
++}
++#endif
++
+ /*
+  * pacer 线程(仅 smooth_bufs>0 时存在)：smooth_q → drm 显示队列，定速。
+  *
+@@ -350,6 +376,10 @@ static void *mp_pacer_thread(void *param)
+             pthread_rwlock_unlock(&mp->thread.rwlock);
+         }
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++        if (!draining)
++            mp_wallpaper_frame_audio(p, item);
++#endif
+         drm_warpper_enqueue_display_item(mp->drm_warpper,
+                                          DRM_WARPPER_LAYER_VIDEO, item);
+ #ifdef MP_TIMING_DEBUG
+@@ -479,6 +509,9 @@ static void *mp_decode_thread(void *param)
+     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
+     unsigned int sample_idx = 0;
+     bool pending_flush = false;
++#ifdef EPASS_WALLPAPER_AUDIO
++    bool first_output = true;
++#endif
+     long long next_frame_time = 0;
+     int out;
+ 
+@@ -504,8 +537,12 @@ static void *mp_decode_thread(void *param)
+         /* GOP 边界(素材回绕)先按 flush 逐帧排空 DPB */
+         if (pending_flush) {
+             out = h264_dpb_next_output(&p->dpb, true);
+-            if (out < 0)
++            if (out < 0) {
+                 pending_flush = false;
++#ifdef EPASS_WALLPAPER_AUDIO
++                first_output = true;
++#endif
++            }
+         } else {
+             out = h264_dpb_next_output(&p->dpb, false);
+         }
+@@ -572,6 +609,13 @@ static void *mp_decode_thread(void *param)
+         if (!item)
+             goto decode_error;
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++        if (p->audio) {
++            unsigned slot = ((uintptr_t)item->userdata & 0xffu) - 1u;
++            p->audio_boundary[slot] = first_output;
++            first_output = false;
++        }
++#endif
+         if (p->smooth_bufs) {
+             /* 交 pacer 定速。ring 满则在此阻塞 = 解码限速阀；
+              * 非 0 返回 = 队列已关，stop 中 */
+@@ -585,6 +629,9 @@ static void *mp_decode_thread(void *param)
+              * 一格 capture 都不多占 */
+             mp_pace_wait(mp, &next_frame_time);
+             mp_reclaim_free_items(mp);
++#ifdef EPASS_WALLPAPER_AUDIO
++            mp_wallpaper_frame_audio(p, item);
++#endif
+             drm_warpper_enqueue_display_item(mp->drm_warpper,
+                                              DRM_WARPPER_LAYER_VIDEO, item);
+         }
+@@ -598,6 +645,9 @@ static void *mp_decode_thread(void *param)
+     return NULL;
+ 
+ decode_error:
++#ifdef EPASS_WALLPAPER_AUDIO
++    atomic_store(&p->audio_paused, 1);
++#endif
+     pthread_rwlock_wrlock(&mp->thread.rwlock);
+     mp->thread.state |= MEDIAPLAYER_DECODER_ERROR | MEDIAPLAYER_DECODER_EXIT;
+     pthread_rwlock_unlock(&mp->thread.rwlock);
+@@ -606,6 +656,9 @@ decode_error:
+     return NULL;
+ 
+ source_lost:
++#ifdef EPASS_WALLPAPER_AUDIO
++    atomic_store(&p->audio_paused, 1);
++#endif
+     /* 片源(通常 SD 上的视频)读取失败：干净停解码，额外置 SOURCE_LOST 供上层区分 */
+     pthread_rwlock_wrlock(&mp->thread.rwlock);
+     mp->thread.state |= MEDIAPLAYER_SOURCE_LOST | MEDIAPLAYER_DECODER_ERROR | MEDIAPLAYER_DECODER_EXIT;
+@@ -623,6 +676,10 @@ static void mp_close_session(mediaplayer_t *mp)
+     if (!mp->session_open)
+         return;
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++    vp_audio_close(p->audio);
++    p->audio = NULL;
++#endif
+     /* fb_ids 在翻转链下索引翻转池,否则索引解码 cap;按对应数量回收 */
+     {
+         unsigned int fb_n = p->yflip ? p->flip_count : p->vdec.cap_count;
+@@ -715,7 +772,7 @@ static bool mp_detect_yflip(void)
+ }
+ 
+ /* play_video/start 的公共段：input_path 已就绪 */
+-static int mp_prepare_and_spawn(mediaplayer_t *mp)
++static int mp_prepare_and_spawn(mediaplayer_t *mp, const char *audio_path)
+ {
+     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
+     char video_path[32], media_path[32];
+@@ -896,6 +953,21 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
+              mp->display_width, mp->display_height, max_ref, cap_count,
+              p->smooth_bufs, p->yflip, p->flip_count, mp->frame_duration_us);
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++    atomic_init(&p->audio_paused, 0);
++    atomic_init(&p->audio_volume, 20);
++    p->audio_started = false;
++    if (audio_path) {
++        p->audio_independent = audio_path[0] != '\0';
++        p->audio = p->audio_independent
++            ? vp_audio_open_loop(audio_path, &p->audio_paused, &p->audio_volume)
++            : vp_audio_open(mp->input_path, &p->audio_paused, &p->audio_volume);
++        if (!p->audio)
++            log_warn("wallpaper audio unavailable; playing without sound");
++    }
++#else
++    (void)audio_path;
++#endif
+     atomic_store(&mp->running, 1);
+ 
+     /* pacer 先起：它阻塞等首帧，解码线程一出帧就有人接 */
+@@ -928,7 +1000,7 @@ error:
+     return -1;
+ }
+ 
+-int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
++static int mp_play(mediaplayer_t *mp, const char *file, const char *audio_path)
+ {
+     if (!mp || !file) {
+         log_error("invalid params");
+@@ -942,9 +1014,21 @@ int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
+ 
+     snprintf(mp->input_path, sizeof(mp->input_path), "%s", file);
+ 
+-    return mp_prepare_and_spawn(mp);
++    return mp_prepare_and_spawn(mp, audio_path);
+ }
+ 
++int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
++{
++    return mp_play(mp, file, NULL);
++}
++
++#ifdef EPASS_WALLPAPER_AUDIO
++int mediaplayer_play_wallpaper_audio(mediaplayer_t *mp, const char *file, const char *audio_path)
++{
++    return mp_play(mp, file, audio_path);
++}
++#endif
++
+ int mediaplayer_stop(mediaplayer_t *mp)
+ {
+     mp_dev_priv_t *p;
+@@ -1030,7 +1114,7 @@ int mediaplayer_start(mediaplayer_t *mp)
+ 
+     snprintf(mp->input_path, sizeof(mp->input_path), "%s", mp->video_path);
+ 
+-    int ret = mp_prepare_and_spawn(mp);
++    int ret = mp_prepare_and_spawn(mp, NULL);
+     if (ret != 0) {
+         return ret;
+     }
+diff --git a/src/render/mediaplayer.h b/src/render/mediaplayer.h
+index b29e139..1ba5887 100644
+--- a/src/render/mediaplayer.h
++++ b/src/render/mediaplayer.h
+@@ -69,6 +69,11 @@ int mediaplayer_destroy(mediaplayer_t *mediaplayer);
+ /* start looping playback of an mp4 file (non-blocking) */
+ int mediaplayer_play_video(mediaplayer_t *mediaplayer, const char *file);
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++/* An empty audio_path selects the embedded AAC track. */
++int mediaplayer_play_wallpaper_audio(mediaplayer_t *mp, const char *video_path, const char *audio_path);
++#endif
++
+ /* stop current decoding if running */
+ int mediaplayer_stop(mediaplayer_t *mediaplayer);
+ 

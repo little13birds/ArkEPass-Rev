@@ -1,3 +1,40 @@
+# Rhodes E-Pass · Rev1 / Rev2
+
+面向 F1C200S、v0.6 0603 主板和 360×640 HSD 配置的社区改版。基于 [官方 Buildroot a3.0-rc2](https://github.com/rhodesepass/buildroot/tree/a3.0-rc2)，保留上游目录结构。定制内容集中在两个目录。
+
+- [hardware](hardware/README.md) 提供两版 PCB、设计 BOM、首板交互 BOM 和返修说明。**rev1 固件要求完成飞线，rev2 正常装配。**
+- [passport](passport) 提供板级驱动、设备树、启动器补丁、媒体应用和构建脚本。音乐、录音、视频、姿态立方体和动态壁纸共用一套应用源码。仅板级配置随 rev 改变。
+
+## 在 Linux 构建
+
+使用区分大小写的原生文件系统和普通用户。先按上游要求安装 Buildroot 依赖，另备 Git、Python 3、CMake 3.28、patch、fakeroot 和 rsync。以下命令在全新检出的仓库根目录执行，任一步失败即停止。首次下载上游依赖需要联网。
+
+```bash
+set -eu
+export JOBS=8
+out="$PWD/passport/build/a3.0-rc2-lf"
+mkdir -p passport/build/logs passport/upstream
+make O="$out" rhodesisland_epass_defconfig
+make O="$out" -j"$JOBS"
+echo 0 > passport/build/logs/a3.0-rc2.exit
+
+cd passport
+git clone https://github.com/rhodesepass/epass-applications.git upstream/epass-applications
+git -C upstream/epass-applications checkout --detach b81e529bcfdeab05807a6a41175253306688cef0
+cp -a overlay/epass-applications/. upstream/epass-applications/
+rev=rev2
+bash firmware/build-sd.sh --rev "$rev"
+bash firmware/build-nand.sh --rev "$rev" --with-apps
+```
+
+输出在 `passport/build/firmware/`。首板返修后将 rev 改为 rev1，依次重跑最后两条命令。NAND 制包复用同版本的 SD 构建结果。请先备份设备，确认屏幕、板型和存储器匹配。这里提供开发源码，尚未从这个公开目录全新编译及双板实测。Windows 辅助脚本另需官方烧录工具及驱动，执行前先阅读参数和路径。
+
+## 来源
+
+Buildroot 基线 `2253465f885e7a51669b477db40261ddfeae2b1c`。应用覆盖层基于 [epass-applications](https://github.com/rhodesepass/epass-applications)，桌面补丁针对 [drm_app_neo](https://github.com/rhodesepass/drm_app_neo/tree/da86dacbb492e3df4c5e10d601cf140d8cf622a9)。音乐界面移植自 SonixOS，见 [许可证](passport/overlay/epass-applications/applications/sonix_music/LICENSE.Sonix)。检索读音数据来自 Unicode Unihan 和 [EDRDG KANJIDIC2](https://www.edrdg.org/wiki/index.php/KANJIDIC_Project)，读音表经提取、转写与合并，相关派生数据沿用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。第三方源码、数据及字体保留各自许可证与署名。
+
+---
+
 # 明日方舟 电子通行证 Buildroot SDK
 
 基于aodzip老师的buildroot-tiny200 发行版，更改rootfs文件系统为UBIFS，在Uboot层做了dtoverlay，并进行硬件解码相关的修补。

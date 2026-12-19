@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.10)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(imu_cube C)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBDRM REQUIRED libdrm)
+  add_subdirectory(../../hal hal)
+  add_subdirectory(../common common)
+  include(CTest)
+endif()
+
+add_executable(imu_cube src/main.c src/attitude.c src/sensor.c src/scene.c)
+set_target_properties(imu_cube PROPERTIES OUTPUT_NAME imu_cube-v10)
+target_compile_features(imu_cube PRIVATE c_std_11)
+target_compile_options(imu_cube PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(imu_cube PRIVATE epass_game)
+
+install(TARGETS imu_cube DESTINATION imu_cube COMPONENT applications)
+install(FILES appconfig.json icon.png DESTINATION imu_cube COMPONENT applications)
+
+if(BUILD_TESTING)
+  add_executable(imu_cube_test tests/test_attitude.c src/attitude.c)
+  target_compile_features(imu_cube_test PRIVATE c_std_11)
+  target_compile_options(imu_cube_test PRIVATE -Wall -Wextra -Wpedantic)
+  target_include_directories(imu_cube_test PRIVATE src)
+  target_link_libraries(imu_cube_test PRIVATE m)
+  add_test(NAME imu_cube_attitude COMMAND imu_cube_test)
+endif()

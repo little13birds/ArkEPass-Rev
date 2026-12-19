@@ -1,0 +1,233 @@
+--- a/st_lsm6dsx.h
++++ b/st_lsm6dsx.h
+@@ -12,6 +12,7 @@
+ #define ST_LSM6DSX_H
+ 
+ #include <linux/device.h>
++#include <linux/workqueue.h>
+ 
+ #define ST_LSM6DS3_DEV_NAME	"lsm6ds3"
+ #define ST_LSM6DS3H_DEV_NAME	"lsm6ds3h"
+@@ -308,6 +309,11 @@
+  * @settings: Pointer to the specific sensor settings in use.
+  */
+ struct st_lsm6dsx_hw {
++	struct mutex motion_lock;
++	struct delayed_work motion_idle;
++	unsigned long motion_deadline;
++	bool motion_running;
++	bool motion_supported;
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	int irq;
+--- a/st_lsm6dsx_core.c
++++ b/st_lsm6dsx_core.c
+@@ -65,6 +65,13 @@
+ #define ST_LSM6DSX_REG_BDU_ADDR			0x12
+ #define ST_LSM6DSX_REG_BDU_MASK			BIT(6)
+ 
++#define ST_LSM6DS3TRC_MOTION_ODR		104
++#define ST_LSM6DS3TRC_MOTION_IDLE_MS	500
++#define ST_LSM6DS3TRC_STATUS		0x1e
++#define ST_LSM6DS3TRC_GYRO_OUT		0x22
++#define ST_LSM6DS3TRC_MOTION_READY	GENMASK(1, 0)
++#define ST_LSM6DS3TRC_IF_INC		BIT(2)
++
+ static const struct iio_chan_spec st_lsm6dsx_acc_channels[] = {
+ 	ST_LSM6DSX_CHANNEL(IIO_ACCEL, 0x28, IIO_MOD_X, 0),
+ 	ST_LSM6DSX_CHANNEL(IIO_ACCEL, 0x2a, IIO_MOD_Y, 1),
+@@ -1112,7 +1119,10 @@
+ 		if (ret)
+ 			break;
+ 
+-		ret = st_lsm6dsx_read_oneshot(sensor, ch->address, val);
++		mutex_lock(&sensor->hw->motion_lock);
++		ret = sensor->hw->motion_running ? -EBUSY :
++		      st_lsm6dsx_read_oneshot(sensor, ch->address, val);
++		mutex_unlock(&sensor->hw->motion_lock);
+ 		iio_device_release_direct_mode(iio_dev);
+ 		break;
+ 	case IIO_CHAN_INFO_SAMP_FREQ:
+@@ -1143,6 +1153,12 @@
+ 	if (err)
+ 		return err;
+ 
++	mutex_lock(&sensor->hw->motion_lock);
++	if (sensor->hw->motion_running) {
++		err = -EBUSY;
++		goto unlock_motion;
++	}
++
+ 	switch (mask) {
+ 	case IIO_CHAN_INFO_SCALE:
+ 		err = st_lsm6dsx_set_full_scale(sensor, val2);
+@@ -1162,6 +1178,8 @@
+ 		break;
+ 	}
+ 
++unlock_motion:
++	mutex_unlock(&sensor->hw->motion_lock);
+ 	iio_device_release_direct_mode(iio_dev);
+ 
+ 	return err;
+@@ -1226,6 +1244,119 @@
+ 	return len;
+ }
+ 
++/* Passport has no IMU IRQ. Keep both sensors active between polls. */
++static void st_lsm6ds3trc_motion_stop(struct st_lsm6dsx_hw *hw)
++{
++	if (!hw->motion_running)
++		return;
++
++	st_lsm6dsx_sensor_set_enable(iio_priv(hw->iio_devs[ST_LSM6DSX_ID_GYRO]), false);
++	st_lsm6dsx_sensor_set_enable(iio_priv(hw->iio_devs[ST_LSM6DSX_ID_ACC]), false);
++	hw->motion_running = false;
++}
++
++static void st_lsm6ds3trc_motion_idle(struct work_struct *work)
++{
++	struct st_lsm6dsx_hw *hw = container_of(to_delayed_work(work),
++					      struct st_lsm6dsx_hw, motion_idle);
++	unsigned long now;
++
++	mutex_lock(&hw->motion_lock);
++	now = jiffies;
++	if (time_before(now, hw->motion_deadline))
++		mod_delayed_work(system_wq, &hw->motion_idle, hw->motion_deadline - now);
++	else
++		st_lsm6ds3trc_motion_stop(hw);
++	mutex_unlock(&hw->motion_lock);
++}
++
++static void st_lsm6ds3trc_motion_cleanup(void *data)
++{
++	struct st_lsm6dsx_hw *hw = data;
++
++	cancel_delayed_work_sync(&hw->motion_idle);
++	mutex_lock(&hw->motion_lock);
++	st_lsm6ds3trc_motion_stop(hw);
++	mutex_unlock(&hw->motion_lock);
++}
++
++static int st_lsm6ds3trc_motion_start(struct st_lsm6dsx_hw *hw, __le16 *sample)
++{
++	struct st_lsm6dsx_sensor *acc = iio_priv(hw->iio_devs[ST_LSM6DSX_ID_ACC]);
++	struct st_lsm6dsx_sensor *gyro = iio_priv(hw->iio_devs[ST_LSM6DSX_ID_GYRO]);
++	u16 accel_odr = acc->odr, gyro_odr = gyro->odr;
++	int ret;
++
++	ret = st_lsm6dsx_update_bits_locked(hw, ST_LSM6DSX_REG_BDU_ADDR,
++					  ST_LSM6DS3TRC_IF_INC, ST_LSM6DS3TRC_IF_INC);
++	if (ret)
++		return ret;
++
++	acc->odr = ST_LSM6DS3TRC_MOTION_ODR;
++	gyro->odr = ST_LSM6DS3TRC_MOTION_ODR;
++	ret = st_lsm6dsx_sensor_set_enable(acc, true);
++	if (!ret) {
++		ret = st_lsm6dsx_sensor_set_enable(gyro, true);
++		if (ret)
++			st_lsm6dsx_sensor_set_enable(acc, false);
++	}
++	acc->odr = accel_odr;
++	gyro->odr = gyro_odr;
++	if (ret)
++		return ret;
++
++	hw->motion_running = true;
++	/* AN5130 tables 14 and 16: 70 ms and up to four samples at 104 Hz. */
++	msleep(125);
++	/* Discard the startup sample that BDU may still be holding. */
++	return st_lsm6dsx_read_locked(hw, ST_LSM6DS3TRC_GYRO_OUT, sample, 12);
++}
++
++static ssize_t st_lsm6ds3trc_motion_raw(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct st_lsm6dsx_sensor *sensor = iio_priv(dev_get_drvdata(dev));
++	struct st_lsm6dsx_hw *hw = sensor->hw;
++	__le16 sample[6];
++	unsigned int status;
++	int ret;
++
++	if (!hw->motion_supported)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&hw->motion_lock);
++	if (!hw->motion_running) {
++		ret = st_lsm6ds3trc_motion_start(hw, sample);
++		if (ret)
++			goto stop;
++	}
++
++	mutex_lock(&hw->page_lock);
++	ret = regmap_read_poll_timeout(hw->regmap, ST_LSM6DS3TRC_STATUS, status,
++				       (status & ST_LSM6DS3TRC_MOTION_READY) ==
++				       ST_LSM6DS3TRC_MOTION_READY, 1000, 30000);
++	if (!ret)
++		ret = regmap_bulk_read(hw->regmap, ST_LSM6DS3TRC_GYRO_OUT, sample,
++				       sizeof(sample));
++	mutex_unlock(&hw->page_lock);
++	if (ret)
++		goto stop;
++
++	hw->motion_deadline = jiffies + msecs_to_jiffies(ST_LSM6DS3TRC_MOTION_IDLE_MS);
++	mod_delayed_work(system_wq, &hw->motion_idle,
++			 msecs_to_jiffies(ST_LSM6DS3TRC_MOTION_IDLE_MS));
++	mutex_unlock(&hw->motion_lock);
++	return scnprintf(buf, PAGE_SIZE, "%d %d %d %d %d %d\n",
++			 (s16)le16_to_cpu(sample[3]), (s16)le16_to_cpu(sample[4]),
++			 (s16)le16_to_cpu(sample[5]), (s16)le16_to_cpu(sample[0]),
++			 (s16)le16_to_cpu(sample[1]), (s16)le16_to_cpu(sample[2]));
++stop:
++	st_lsm6ds3trc_motion_stop(hw);
++	mutex_unlock(&hw->motion_lock);
++	return ret;
++}
++
++static IIO_DEVICE_ATTR(passport_motion_raw, 0444, st_lsm6ds3trc_motion_raw, NULL, 0);
+ static IIO_DEV_ATTR_SAMP_FREQ_AVAIL(st_lsm6dsx_sysfs_sampling_frequency_avail);
+ static IIO_DEVICE_ATTR(in_accel_scale_available, 0444,
+ 		       st_lsm6dsx_sysfs_scale_avail, NULL, 0);
+@@ -1235,6 +1366,7 @@
+ static struct attribute *st_lsm6dsx_acc_attributes[] = {
+ 	&iio_dev_attr_sampling_frequency_available.dev_attr.attr,
+ 	&iio_dev_attr_in_accel_scale_available.dev_attr.attr,
++	&iio_dev_attr_passport_motion_raw.dev_attr.attr,
+ 	NULL,
+ };
+ 
+@@ -1496,6 +1628,7 @@
+ 	mutex_init(&hw->fifo_lock);
+ 	mutex_init(&hw->conf_lock);
+ 	mutex_init(&hw->page_lock);
++	mutex_init(&hw->motion_lock);
+ 
+ 	hw->buff = devm_kzalloc(dev, ST_LSM6DSX_BUFF_SIZE, GFP_KERNEL);
+ 	if (!hw->buff)
+@@ -1513,6 +1646,14 @@
+ 		hw->iio_devs[i] = st_lsm6dsx_alloc_iiodev(hw, i, name);
+ 		if (!hw->iio_devs[i])
+ 			return -ENOMEM;
++	}
++
++	hw->motion_supported = hw_id == ST_LSM6DS3TRC_ID && irq <= 0;
++	if (hw->motion_supported) {
++		INIT_DELAYED_WORK(&hw->motion_idle, st_lsm6ds3trc_motion_idle);
++		err = devm_add_action_or_reset(dev, st_lsm6ds3trc_motion_cleanup, hw);
++		if (err)
++			return err;
+ 	}
+ 
+ 	err = st_lsm6dsx_init_device(hw);
+@@ -1550,6 +1691,9 @@
+ 	struct st_lsm6dsx_hw *hw = dev_get_drvdata(dev);
+ 	struct st_lsm6dsx_sensor *sensor;
+ 	int i, err = 0;
++
++	if (hw->motion_supported)
++		st_lsm6ds3trc_motion_cleanup(hw);
+ 
+ 	for (i = 0; i < ST_LSM6DSX_ID_MAX; i++) {
+ 		if (!hw->iio_devs[i])

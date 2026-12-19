@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "app_ver": 14,
+  "name": "音乐播放器",
+  "uuid": "1da88efe-5ec9-4e3d-91b3-b7f4b657db5f",
+  "description": "播放 SD 卡里的 WAV、MP3 和 FLAC 音乐。",
+  "icon": "icon.png",
+  "executable": {"file": "music_player-v14"},
+  "type": "fg",
+  "extensions": [".wav", ".mp3", ".flac"],
+  "screens": ["360x640", "480x854", "720x1280"]
+}

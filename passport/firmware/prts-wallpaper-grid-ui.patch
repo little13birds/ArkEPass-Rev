@@ -1,0 +1,282 @@
+--- a/src/render/mediaplayer.h
++++ b/src/render/mediaplayer.h
+@@ -40,6 +40,9 @@
+     char                 video_path[256];
+     atomic_int           running;
+     uint32_t             frame_duration_us;
++#ifdef EPASS_WALLPAPER_AUDIO
++    atomic_int           wallpaper_calibration;
++#endif
+ 
+     /* 未从 free_queue 回流的帧 item 数；stop 时据此等待离屏 */
+     int                  items_in_flight;
+@@ -71,6 +74,13 @@
+ int mediaplayer_play_video(mediaplayer_t *mediaplayer, const char *file);
+ 
+ #ifdef EPASS_WALLPAPER_AUDIO
++/* Nonnegative values are the number of still samples collected. */
++enum {
++    MP_GRID_CAL_INACTIVE = -4,
++    MP_GRID_CAL_SKIP = -3,
++    MP_GRID_CAL_WAIT_UI = -2,
++    MP_GRID_CAL_OFFLINE = -1,
++};
+ /* An empty audio_path selects the embedded AAC track. */
+ int mediaplayer_play_wallpaper_audio(mediaplayer_t *mp, const char *video_path, const char *audio_path);
+ int mediaplayer_play_wallpaper_grid(mediaplayer_t *mp, const char *video_path,
+--- a/src/render/wallpaper_grid.h
++++ b/src/render/wallpaper_grid.h
+@@ -24,5 +24,5 @@
+ } wallpaper_grid_state_t;
+ 
+ unsigned wallpaper_grid_sample(wallpaper_grid_state_t *state, const wallpaper_grid_t *grid,
+-                               uint64_t now);
++                               uint64_t now, bool skip);
+ #endif
+--- a/src/render/wallpaper_grid.c
++++ b/src/render/wallpaper_grid.c
+@@ -14,7 +14,7 @@
+ }
+ 
+ unsigned wallpaper_grid_sample(wallpaper_grid_state_t *state, const wallpaper_grid_t *grid,
+-                               uint64_t now)
++                               uint64_t now, bool skip)
+ {
+     if (!state->online) {
+         if (now < state->next_probe_ms)
+@@ -40,7 +40,10 @@
+ 
+     float dt = state->last_sample_ms ? (float)(now - state->last_sample_ms) / 1000.0f : 0.0f;
+     state->last_sample_ms = now;
+-    attitude_update(&state->attitude, to_board(accel), to_board(gyro), dt);
++    if (skip && !state->attitude.ready)
++        attitude_start_uncalibrated(&state->attitude, to_board(accel));
++    else
++        attitude_update(&state->attitude, to_board(accel), to_board(gyro), dt);
+     if (!state->attitude.ready)
+         return grid->center;
+ 
+--- a/src/render/mediaplayer.c
++++ b/src/render/mediaplayer.c
+@@ -544,11 +544,25 @@
+         if (grid_mode) {
+             uint64_t now = get_mono_us();
+             if (now >= next_probe) {
+-                desired = wallpaper_grid_sample(&p->grid_state, &p->grid, now / 1000);
++                int cal = atomic_load(&mp->wallpaper_calibration);
++                if (cal != MP_GRID_CAL_WAIT_UI) {
++                    desired = wallpaper_grid_sample(&p->grid_state, &p->grid, now / 1000,
++                                                    cal == MP_GRID_CAL_SKIP);
++                    if (cal >= MP_GRID_CAL_OFFLINE && cal < IMU_CALIBRATION_SAMPLES) {
++                        int progress = p->grid_state.online
++                            ? (int)p->grid_state.attitude.still_samples : MP_GRID_CAL_OFFLINE;
++                        atomic_compare_exchange_strong(&mp->wallpaper_calibration, &cal, progress);
++                    }
++                }
+                 next_probe = now + 10000;
+             }
+             if (last_view == desired || now < next_flip) {
+-                usleep(8000);
++                uint64_t wake = next_probe;
++                if (last_view != desired && next_flip < wake)
++                    wake = next_flip;
++                uint64_t elapsed_now = get_mono_us();
++                if (wake > elapsed_now)
++                    usleep(wake - elapsed_now);
+                 continue;
+             }
+             struct h264_slice_hdr hdr;
+@@ -559,7 +573,7 @@
+                 goto decode_error;
+             out = h264_dpb_next_output(&p->dpb, true);
+             last_view = desired;
+-            next_flip = now + 50000;
++            next_flip = now + 33333; /* At most 30 new views per second. */
+         } else
+ #endif
+         {
+@@ -680,6 +694,7 @@
+ 
+ decode_error:
+ #ifdef EPASS_WALLPAPER_AUDIO
++    atomic_store(&mp->wallpaper_calibration, MP_GRID_CAL_INACTIVE);
+     atomic_store(&p->audio_paused, 1);
+ #endif
+     pthread_rwlock_wrlock(&mp->thread.rwlock);
+@@ -691,6 +706,7 @@
+ 
+ source_lost:
+ #ifdef EPASS_WALLPAPER_AUDIO
++    atomic_store(&mp->wallpaper_calibration, MP_GRID_CAL_INACTIVE);
+     atomic_store(&p->audio_paused, 1);
+ #endif
+     /* 片源(通常 SD 上的视频)读取失败：干净停解码，额外置 SOURCE_LOST 供上层区分 */
+@@ -716,6 +732,7 @@
+     if (p->grid_state.online)
+         imu_sensor_close(&p->grid_state.sensor);
+     p->grid_state = (wallpaper_grid_state_t){0};
++    atomic_store(&mp->wallpaper_calibration, MP_GRID_CAL_INACTIVE);
+ #endif
+     /* fb_ids 在翻转链下索引翻转池,否则索引解码 cap;按对应数量回收 */
+     {
+@@ -753,6 +770,9 @@
+         log_error("mediaplayer priv alloc failed");
+         return -1;
+     }
++#ifdef EPASS_WALLPAPER_AUDIO
++    atomic_init(&mp->wallpaper_calibration, MP_GRID_CAL_INACTIVE);
++#endif
+     pthread_rwlock_init(&mp->thread.rwlock, NULL);
+     atomic_store(&mp->running, 0);
+     mp->drm_warpper = drm_warpper;
+@@ -1009,6 +1029,8 @@
+              p->smooth_bufs, p->yflip, p->flip_count, mp->frame_duration_us);
+ 
+ #ifdef EPASS_WALLPAPER_AUDIO
++    if (grid)
++        atomic_store(&mp->wallpaper_calibration, MP_GRID_CAL_WAIT_UI);
+     atomic_init(&p->audio_paused, 0);
+     atomic_init(&p->audio_volume, 20);
+     p->audio_started = false;
+--- a/src/ui_screens/screen_manager.h
++++ b/src/ui_screens/screen_manager.h
+@@ -24,6 +24,7 @@
+     SCREEN_WARNING,
+     SCREEN_CONFIRM,
+     SCREEN_USBSELECT,
++    SCREEN_WALLPAPER_CAL,
+     SCREEN_COUNT
+ } screen_id_t;
+ 
+--- a/src/ui_screens/screen_manager.c
++++ b/src/ui_screens/screen_manager.c
+@@ -18,6 +18,50 @@
+ #include "screens/screen_warning.h"
+ #include "screens/screen_confirm.h"
+ #include "screens/screen_usbselect.h"
++
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "render/mediaplayer.h"
++#include "screens/screen_common.h"
++
++extern mediaplayer_t g_mediaplayer;
++static lv_obj_t *s_cal_status;
++static lv_obj_t *s_cal_progress;
++static int s_cal_last;
++static uint32_t s_cal_done_tick;
++
++static lv_obj_t *wallpaper_cal_create(void)
++{
++    lv_obj_t *root = ui_screen_root_bare();
++    lv_obj_t *title = lv_label_create(root);
++    add_style_label_large(title);
++    lv_obj_set_pos(title, S(20), S(12));
++    lv_label_set_text(title, "姿态校准");
++
++    s_cal_status = lv_label_create(root);
++    add_style_label_small(s_cal_status);
++    lv_obj_set_pos(s_cal_status, S(20), S(48));
++
++    s_cal_progress = lv_bar_create(root);
++    lv_obj_set_pos(s_cal_progress, S(20), S(75));
++    lv_obj_set_size(s_cal_progress, S(320), S(7));
++    lv_bar_set_range(s_cal_progress, 0, IMU_CALIBRATION_SAMPLES);
++
++    lv_obj_t *help = lv_label_create(root);
++    add_style_label_small(help);
++    lv_obj_set_pos(help, S(20), S(93));
++    lv_label_set_text(help, "确认或返回跳过");
++    return root;
++}
++
++static void wallpaper_cal_update(int state)
++{
++    const char *text = state == MP_GRID_CAL_OFFLINE ? "等待姿态传感器"
++        : state >= IMU_CALIBRATION_SAMPLES ? "校准完成" : "请将设备平稳放置";
++    if (lv_strcmp(lv_label_get_text(s_cal_status), text) != 0)
++        lv_label_set_text(s_cal_status, text);
++    lv_bar_set_value(s_cal_progress, state < 0 ? 0 : state, LV_ANIM_OFF);
++}
++#endif
+ 
+ typedef lv_obj_t *(*screen_create_fn)(void);
+ typedef void (*screen_tick_fn)(void);
+@@ -90,6 +134,11 @@
+     s_screens[SCREEN_WARNING]    = (screen_entry_t){ screen_warning_create,    NULL,                   NULL, UI_WARNING_Y, false };
+     s_screens[SCREEN_CONFIRM]    = (screen_entry_t){ screen_confirm_create,    NULL,                   NULL, UI_CONFIRM_Y, false };
+     s_screens[SCREEN_USBSELECT]  = (screen_entry_t){ screen_usbselect_create,  NULL,                   NULL, UI_USBSELECT_Y, false };
++#ifdef EPASS_WALLPAPER_AUDIO
++    s_screens[SCREEN_WALLPAPER_CAL] = (screen_entry_t){
++        wallpaper_cal_create, NULL, NULL, SCREEN_HEIGHT - S(125), false
++    };
++#endif
+ }
+ 
+ // 瞬切内容，不做 LVGL 软件过渡。过渡观感交给硬件图层 Y 滑动(ui_plane_move)：
+@@ -304,8 +353,45 @@
+     s_current = id;
+ }
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++static void wallpaper_cal_tick(void)
++{
++    atomic_int *calibration = &g_mediaplayer.wallpaper_calibration;
++    int state = atomic_load(calibration);
++    bool settled = !s_curtain || lv_obj_has_flag(s_curtain, LV_OBJ_FLAG_HIDDEN);
++    if (s_current == SCREEN_SPINNER && settled && state == MP_GRID_CAL_WAIT_UI) {
++        screen_show(SCREEN_WALLPAPER_CAL);
++        s_cal_last = state;
++        wallpaper_cal_update(state);
++        return;
++    }
++
++    if (s_current != SCREEN_WALLPAPER_CAL || !settled)
++        return;
++    if (state == MP_GRID_CAL_WAIT_UI) {
++        atomic_compare_exchange_strong(calibration, &state, MP_GRID_CAL_OFFLINE);
++        return;
++    }
++    if (state == MP_GRID_CAL_INACTIVE || state == MP_GRID_CAL_SKIP) {
++        screen_show(SCREEN_SPINNER);
++        return;
++    }
++    if (state != s_cal_last) {
++        s_cal_last = state;
++        wallpaper_cal_update(state);
++        if (state >= IMU_CALIBRATION_SAMPLES)
++            s_cal_done_tick = lv_tick_get();
++    }
++    if (state >= IMU_CALIBRATION_SAMPLES && lv_tick_elaps(s_cal_done_tick) >= 350)
++        screen_show(SCREEN_SPINNER);
++}
++#endif
++
+ void screens_tick(void)
+ {
++#ifdef EPASS_WALLPAPER_AUDIO
++    wallpaper_cal_tick();
++#endif
+     if (s_screens[s_current].tick) {
+         s_screens[s_current].tick();
+     }
+@@ -332,6 +418,20 @@
+     if (key == LV_KEY_END) {
+         ui_hook_shutdown_request();
+     }
++
++#ifdef EPASS_WALLPAPER_AUDIO
++    if (s_current == SCREEN_WALLPAPER_CAL) {
++        if (key == LV_KEY_ESC || key == LV_KEY_ENTER) {
++            atomic_int *calibration = &g_mediaplayer.wallpaper_calibration;
++            int state = atomic_load(calibration);
++            while (state >= MP_GRID_CAL_WAIT_UI && state < IMU_CALIBRATION_SAMPLES &&
++                   !atomic_compare_exchange_weak(calibration, &state, MP_GRID_CAL_SKIP)) {
++            }
++            screen_show(SCREEN_SPINNER);
++        }
++        return;
++    }
++#endif
+ 
+     // 扩列图：3/4 键(ESC/ENTER)关闭回 spinner，其余键交给扩列图自身
+     if (s_current == SCREEN_DISPLAYIMG) {

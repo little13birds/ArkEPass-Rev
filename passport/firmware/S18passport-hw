@@ -1,0 +1,16 @@
+#!/bin/sh
+
+[ "$1" = start ] || exit 0
+[ -r /etc/passport-revision ] || exit 0
+[ -r /proc/device-tree/chosen/passport,board-revision ] || exit 0
+board=$(tr -d '\000' </proc/device-tree/chosen/passport,board-revision)
+[ "$board" = "$(cat /etc/passport-revision)" ] || exit 0
+
+result=0
+for driver in st_lsm6dsx_spi passport-tac5242 sun4i-i2s snd-soc-simple-card; do
+	if ! modprobe "$driver"; then
+		printf 'Passport %s: cannot load %s\n' "$board" "$driver" >&2
+		result=1
+	fi
+done
+exit "$result"

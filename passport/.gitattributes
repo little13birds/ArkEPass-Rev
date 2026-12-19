@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.patch text eol=lf
+*.py text eol=lf
+S18passport-hw text eol=lf
+*.otf binary
+*.png binary
