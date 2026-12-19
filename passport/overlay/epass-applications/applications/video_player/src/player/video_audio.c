@@ -22,12 +22,25 @@ struct vp_audio {
     aac_m4a_t decoder;
     struct pcm *pcm;
     pthread_t worker;
-    bool repeat;
+    bool repeat, reusable;
     atomic_int *paused;
     atomic_uint *volume;
     atomic_bool stop, valid;
     atomic_uint anchor, revision, clock_ms;
 };
+
+/* The foreground player opens/closes sessions serially. Looping wallpapers
+ * never participate, so switching to a different app releases the device. */
+static bool retain_output;
+static struct pcm *idle_output;
+void vp_audio_set_session(bool enabled)
+{
+    retain_output = enabled;
+    if (!enabled && idle_output) {
+        pcm_close(idle_output);
+        idle_output = NULL;
+    }
+}
 
 static struct pcm *open_output(void)
 {
@@ -208,7 +221,7 @@ static void *audio_worker(void *arg)
         /* Let the last ramp/silence reach the DAC before releasing the device. */
         if (write_block(fd, (int16_t[BLOCK * 2]){0}))
             ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
-        pcm_stop(audio->pcm);
+        audio->reusable = pcm_stop(audio->pcm) == 0 && failures == 0;
     }
     atomic_store(&audio->valid, false);
     log_info("video audio: write recoveries=%u", recoveries);
@@ -224,7 +237,14 @@ static vp_audio_t *open_audio(const char *path, atomic_int *paused, atomic_uint 
     unsigned rate = 0;
     if (!audio->file || !aac_m4a_open(&audio->decoder, audio->file, true, &rate))
         goto fail;
-    if (rate != RATE || !(audio->pcm = open_output())) {
+    if (rate == RATE) {
+        if (!repeat && retain_output && idle_output) {
+            audio->pcm = idle_output;
+            idle_output = NULL;
+        } else
+            audio->pcm = open_output();
+    }
+    if (!audio->pcm) {
         log_warn("video audio unavailable (AAC rate %u Hz or no PCM output)", rate);
         goto fail;
     }
@@ -266,7 +286,10 @@ void vp_audio_close(vp_audio_t *audio)
         return;
     atomic_store(&audio->stop, true);
     pthread_join(audio->worker, NULL);
-    pcm_close(audio->pcm);
+    if (retain_output && !audio->repeat && audio->reusable && !idle_output)
+        idle_output = audio->pcm;
+    else
+        pcm_close(audio->pcm);
     aac_m4a_close(&audio->decoder);
     fclose(audio->file);
     free(audio);

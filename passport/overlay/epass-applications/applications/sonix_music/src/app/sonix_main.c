@@ -4131,6 +4131,7 @@ int main(int argc, char **argv)
     }
     cfg_writer_start(&app);
     music_audio_init(&app.audio, app.state_cfg.play_mode);
+    app.audio.keep_pcm = true;
     app.session_start_ms = now_ms();
     atomic_store(&app.audio.volume, app.state_cfg.volume);
     atomic_store(&app.audio.force_16bit, app.state_cfg.force_16bit);

@@ -6,6 +6,8 @@
 
 typedef struct vp_audio vp_audio_t;
 
+/* Only the standalone, single-player app opts in. Call after stopping the player. */
+void vp_audio_set_session(bool enabled);
 vp_audio_t *vp_audio_open(const char *path, atomic_int *paused, atomic_uint *volume);
 /* Loop a standalone AAC file independently of any picture changes. */
 vp_audio_t *vp_audio_open_loop(const char *path, atomic_int *paused, atomic_uint *volume);

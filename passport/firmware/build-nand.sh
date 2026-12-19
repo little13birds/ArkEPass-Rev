@@ -68,6 +68,10 @@ if [[ $# == 3 ]]; then
             patch --dry-run -p1 -d "$drm_app_build" <"$grid_ui_patch"
             patch -p1 -d "$drm_app_build" <"$grid_ui_patch"
         fi
+        order_patch="$root/firmware/prts-app-order.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$order_patch" >/dev/null 2>&1; then
+            patch --forward -p1 -d "$drm_app_build" <"$order_patch"
+        fi
         faad_build="$build/applications/sonix_music/vendor/faad2"
         "$cmake" -S "$drm_app_build" -B "$drm_app_build" \
             -DPASSPORT_AUDIO_APP_SOURCE="$apps/applications" -DPASSPORT_FAAD_BUILD="$faad_build"
@@ -128,6 +132,9 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
             test -z "$(find rootfs/app -maxdepth 1 -name "music_player-v*" -print -quit)"
             for staged in "$2"/*; do
                 executable=$(python3 -c "import json,re,sys; app=json.load(open(sys.argv[1])); name=app[\"executable\"][\"file\"]; assert re.fullmatch(r\"(imu_cube|wallpaper_3d|sonix_music|video_player|recorder)-v[1-9][0-9]*\", name) and name.endswith(\"-v{}\".format(app[\"app_ver\"])); print(name)" "$staged/appconfig.json")
+                if [[ "$executable" == sonix_music-v* ]]; then
+                    test "$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"name\"])" "$staged/appconfig.json")" = "音乐播放器"
+                fi
                 if [[ "$executable" == video_player-v* ]]; then
                     rm -rf -- rootfs/app/video_player
                     for old_video in rootfs/app/video_player-v*; do
@@ -149,7 +156,7 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
                     test -f rootfs/usr/lib/liblvgl.so.9
                 fi
                 if [[ -f "$staged/LICENSE.Sonix" ]]; then
-                    install -m 0644 "$staged/LICENSE.Sonix" "$application/"
+                    install -m 0644 "$staged/LICENSE.Sonix" "$staged/LICENSE.font" "$application/"
                 fi
                 chown -R 0:0 "$application"
                 for file in "$executable" appconfig.json icon.png; do
@@ -157,7 +164,6 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
                 done
                 printf "Verified app and assets at /app/%s\n" "$executable"
             done
-            test "$(python3 -c "import json; print(json.load(open(\"rootfs/app/sonix_music-v10/appconfig.json\"))[\"name\"])")" = "音乐播放器"
             driver=rootfs/lib/modules/5.4.99/kernel/drivers/iio/imu/st_lsm6dsx/st_lsm6dsx.ko
             test -f "$driver"
             install -m 0644 "$3" "$driver"

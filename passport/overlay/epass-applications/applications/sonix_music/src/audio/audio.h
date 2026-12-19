@@ -26,6 +26,10 @@ typedef enum {
 } playback_state_t;
 
 typedef struct {
+    /* Optional PCM reservation between workers, consumed only after join. */
+    bool keep_pcm;
+    struct pcm *idle_pcm;
+    unsigned idle_card, idle_rate, idle_bits, idle_period, idle_count;
     pthread_t worker;
     pthread_mutex_t queue_mu;
     bool queue_mu_ready;

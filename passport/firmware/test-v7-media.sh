@@ -33,6 +33,8 @@ qemu=$root/build/host-debs/root/usr/bin/qemu-arm
 out=$(mktemp -d "$root/build/v7-smoke.XXXXXX")
 echo "Output: $out"
 cd "$out"
+cc -Wall -Wextra -Werror "$a/video_player/tests/subtitles.c" -o srt-test
+./srt-test
 # The target interpreter symlink is absolute. Keep the target untouched.
 mkdir -p "$out/loader/lib"
 ln -s "$sys/lib/libc.so" "$out/loader/lib/ld-musl-arm.so.1"

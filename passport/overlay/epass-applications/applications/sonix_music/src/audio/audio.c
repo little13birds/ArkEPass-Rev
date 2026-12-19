@@ -1155,9 +1155,9 @@ static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
         ctx->pcm = open_playback(audio, ctx->card, rate, period_frames, &ctx->bits, &ctx->period_count);
         if (!ctx->pcm)
             return MUSIC_PCM_ERROR;
-        atomic_store(&audio->pcm_bits, ctx->bits);
-        atomic_store(&audio->pcm_rate, ctx->rate);
     }
+    atomic_store(&audio->pcm_bits, ctx->bits);
+    atomic_store(&audio->pcm_rate, ctx->rate);
     unsigned base_ms = 341u;
     uint32_t vis_smooth_q8 = 325u << 8;
     if (rate > 0) {
@@ -1447,15 +1447,28 @@ static void *playback_worker(void *data)
     int card = music_codec_card();
     if (card >= 0 && !atomic_load(&audio->stop)) {
         playback_ctx_t ctx = {.card = (unsigned)card};
-        ctx.rate = MUSIC_RATE;
-        ctx.period_frames = MUSIC_PERIOD;
-        ctx.pcm = open_playback(audio, ctx.card, ctx.rate, ctx.period_frames,
-                                &ctx.bits, &ctx.period_count);
-        if (ctx.pcm)
-            state = run_playlist(audio, &ctx);
-        else
-            state = MUSIC_PCM_ERROR;
-        if (ctx.pcm)
+        /* Wait for the decoder's actual format, never speculatively open 48 kHz. */
+        if (audio->idle_pcm) {
+            if (audio->idle_card == ctx.card &&
+                !(audio->idle_bits != 16 && atomic_load(&audio->force_16bit))) {
+                ctx.pcm = audio->idle_pcm;
+                ctx.rate = audio->idle_rate;
+                ctx.bits = audio->idle_bits;
+                ctx.period_frames = audio->idle_period;
+                ctx.period_count = audio->idle_count;
+            } else
+                pcm_close(audio->idle_pcm);
+            audio->idle_pcm = NULL;
+        }
+        state = run_playlist(audio, &ctx);
+        if (ctx.pcm && audio->keep_pcm && state != MUSIC_PCM_ERROR && !ctx.need_reopen) {
+            audio->idle_pcm = ctx.pcm;
+            audio->idle_card = ctx.card;
+            audio->idle_rate = ctx.rate;
+            audio->idle_bits = ctx.bits;
+            audio->idle_period = ctx.period_frames;
+            audio->idle_count = ctx.period_count;
+        } else if (ctx.pcm)
             pcm_close(ctx.pcm);
     }
     atomic_store(&audio->pcm_bits, 0);
@@ -1491,6 +1504,10 @@ void music_audio_init(music_audio_t *audio, play_mode_t initial_mode)
 void music_audio_destroy(music_audio_t *audio)
 {
     music_audio_stop(audio);
+    if (audio->idle_pcm) {
+        pcm_close(audio->idle_pcm);
+        audio->idle_pcm = NULL;
+    }
     free(audio->vis_ring);
     audio->vis_ring = NULL;
     if (audio->queue_mu_ready) {

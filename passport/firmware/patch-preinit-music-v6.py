@@ -68,7 +68,7 @@ if [ -d /overlay/upper/app ] && [ ! -L /overlay/upper/app ]; then
         if len(sys.argv) == 4 and sys.argv[3] == "--wallpaper-audio":
             insertion += """
 # An older launcher may have copied these two built-in executables into upper.
-launcher_migration=/overlay/upper/.passport_wallpaper_grid_ui_launcher
+launcher_migration=/overlay/upper/.passport_media_order_launcher_v1
 if [ ! -e "$launcher_migration" ] && [ ! -L /overlay/upper/root ]; then
     if retire_passport_app /overlay/upper/root/app_360 &&
        retire_passport_app /overlay/upper/root/app_720; then

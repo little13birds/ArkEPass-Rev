@@ -6,7 +6,7 @@
 #include <tinyalsa/asoundlib.h>
 #include <math.h>
 #include <sys/stat.h>
-static unsigned total, opens;
+static unsigned total, opens, closes, stops;
 static atomic_int mock_level;
 static int input, output;
 struct pcm *pcm_open(unsigned card, unsigned dev, unsigned flags, const struct pcm_config *cfg)
@@ -79,8 +79,15 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
     va_end(args);
     return 0;
 }
+int pcm_stop(struct pcm *pcm)
+{
+    assert(pcm == (struct pcm *)&input);
+    ++stops;
+    return 0;
+}
 int pcm_close(struct pcm *pcm)
 {
+    ++closes;
     (void)pcm;
     return 0;
 }
@@ -131,12 +138,12 @@ int main(void)
     load_settings(&settings);
     home();
     render("home");
-    assert(page == HOME && !opens);
+    assert(page == HOME && opens == 1 && total == 0);
     handle_key(2, false);
     wait_samples(2400);
     assert(page == MONITOR && selection == RECORD_KEY);
     handle_key(3, false);
-    assert(page == HOME && opens == 1);
+    assert(page == HOME && opens == 1 && stops == 1 && !closes);
     handle_key(1, false);
     handle_key(2, false);
     assert(page == SETTINGS);
@@ -377,4 +384,6 @@ int main(void)
     printf("PASS: continuous capture and 0/1/3/5s pre-roll, timed stop and exact segmentation "
            "(scaled time),   preview, LVGL, recording, "
            "pause/resume, gain, save, playback, discard, recovery, delete, four rates\n");
+    shutdown_audio();
+    assert(opens == closes);
 }

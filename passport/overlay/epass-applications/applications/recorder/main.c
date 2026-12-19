@@ -197,6 +197,7 @@ static void problem(const char *text)
 static void home(void)
 {
     stop_audio(false);
+    prime_audio(settings);
     go(HOME);
     selection = home_row;
 }
@@ -1052,7 +1053,7 @@ int main(void)
         usleep((delay > 10 ? 10 : delay + 1) * 1000);
     }
     wake();
-    stop_audio(false);
+    shutdown_audio();
     save_settings(&settings);
     epass_key_indicator_deinit(&indicator);
     epass_volume_overlay_deinit(&volume_ui);

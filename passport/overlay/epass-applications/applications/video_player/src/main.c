@@ -1,5 +1,6 @@
 #include "port/platform.h"
 #include "player/mediaplayer.h"
+#include "player/video_audio.h"
 #include "ui/ui.h"
 #include "utils/log.h"
 
@@ -46,6 +47,7 @@ int main(int argc, char **argv)
     }
     if(mediaplayer_init(&mp, &platform.drm, platform.width, platform.height) < 0)
         goto cleanup_platform;
+    vp_audio_set_session(true);
     ui = vp_ui_create(&platform, &mp, argc == 2 ? argv[1] : NULL);
     if(!ui) goto cleanup_player;
 
@@ -66,6 +68,7 @@ int main(int argc, char **argv)
 cleanup_player:
     mediaplayer_stop(&mp);
     mediaplayer_destroy(&mp);
+    vp_audio_set_session(false);
 cleanup_platform:
     vp_platform_destroy(&platform);
 cleanup_log:

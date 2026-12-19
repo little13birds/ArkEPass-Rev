@@ -10,6 +10,7 @@ enum {
     OPT_RESUME,
     OPT_STEP,
     OPT_ROT,
+    OPT_SUBS,
     OPT_COUNT,
     SHOW_HISTORY = OPT_COUNT,
     SHOW_INFO,
@@ -18,14 +19,15 @@ enum {
 typedef struct {
     unsigned char value[OPT_COUNT];
 } vp_options_t;
-static const int max_choice[] = {END_REPEAT_ONE, RESUME_NEVER, 3, 4};
+static const int max_choice[] = {END_REPEAT_ONE, RESUME_NEVER, 3, 4, 1};
 static const unsigned steps_ms[] = {5000, 10000, 15000, 30000};
 
 static const char *option_name(int index, bool zh)
 {
     static const char *const names[][2] = {{"After playback", "播放结束"}, {"Resume", "断点续播"},
                                            {"Seek step", "快进步长"},      {"Rotation", "画面旋转"},
-                                           {"Recent", "最近播放"},         {"Details", "视频详情"}};
+                                           {"Subtitles", "外挂字幕"},      {"Recent", "最近播放"},
+                                           {"Details", "视频详情"}};
     return names[index][zh];
 }
 
@@ -43,7 +45,8 @@ static const char *option_value(int index, int value, bool zh)
          {"0 deg", "原始方向"},
          {"90 deg", "90 度"},
          {"180 deg", "180 度"},
-         {"270 deg", "270 度"}}};
+         {"270 deg", "270 度"}},
+        {{"Auto", "自动"}, {"Off", "关闭"}}};
     return labels[index][value][zh];
 }
 
@@ -60,6 +63,7 @@ static const char *option_help(int index, int value, bool zh)
          {"Start from the beginning", "清除旧进度，以后都从头播放"}},
         {{"Menu tap or first hold", "菜单点按或全屏长按的起始步长"}},
         {{"Applies on open", "打开视频时应用旋转角度"}},
+        {{"Same-name UTF-8 .srt", "同名 UTF-8 .srt，最多两行"}},
         {{"Last 16 videos", "最近看过的 16 部视频"}},
         {{"Selected video", "查看列表中选中的视频"}}};
     return notes[index][index >= OPT_STEP ? 0 : value][zh];
@@ -71,10 +75,11 @@ static inline bool options_load(const char *path, vp_options_t *out)
     FILE *f = fopen(path, "rb");
     if (!f)
         return false;
-    char b[9];
+    char b[10];
     size_t len = fread(b, 1, sizeof b, f);
     bool valid = !ferror(f) &&
-                 ((len == 7 && !memcmp(b, "V1 ", 3)) || (len == 8 && !memcmp(b, "V2 ", 3))) &&
+                 ((len == 7 && !memcmp(b, "V1 ", 3)) || (len == 8 && !memcmp(b, "V2 ", 3)) ||
+                  (len == 9 && !memcmp(b, "V3 ", 3))) &&
                  b[len - 1] == '\n';
     fclose(f);
     if (!valid)
@@ -91,7 +96,7 @@ static inline bool options_load(const char *path, vp_options_t *out)
 
 static inline bool options_save(const char *path, const vp_options_t *o)
 {
-    char b[] = "V2 0000\n";
+    char b[] = "V3 00000\n";
     for (int i = 0; i < OPT_COUNT; ++i)
         b[3 + i] += (char)o->value[i];
     return epass_replace_file(path, b, sizeof b - 1);

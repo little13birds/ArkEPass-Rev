@@ -25,7 +25,10 @@ static Operation operation;
 static Meter meter;
 static Clip source;
 static music_audio_t player;
-static bool listening;
+static bool listening, player_ready;
+/* Owned by the UI except between pthread_create and pthread_join. */
+static struct pcm *input_pcm;
+static unsigned input_rate;
 
 /* Only the UI thread owns player lifetime and samples playback state. */
 static Meter playback_meter(void)
@@ -121,6 +124,37 @@ static struct pcm *open_capture(unsigned rate)
         }
     }
     return NULL;
+}
+
+static void release_input(void)
+{
+    if (input_pcm)
+        pcm_close(input_pcm);
+    input_pcm = NULL;
+}
+
+static void release_player(void)
+{
+    if (player_ready)
+        music_audio_destroy(&player);
+    player_ready = false;
+}
+
+static void reserve_input(unsigned rate)
+{
+    if (input_pcm && input_rate != rate)
+        release_input();
+    if (!input_pcm) {
+        input_pcm = open_capture(rate);
+        input_rate = rate;
+    }
+}
+
+/* Reserve the device without reading samples or starting pre-roll on Home. */
+void prime_audio(Settings settings)
+{
+    if (!active && !player_ready)
+        reserve_input(rates[settings.value[RATE]]);
 }
 
 static unsigned split_samples(unsigned rate)
@@ -347,12 +381,14 @@ static void *audio_loop(void *unused)
 {
     (void)unused;
     unsigned rate = rates[config.value[RATE]];
-    struct pcm *pcm = open_capture(rate);
-    if (!pcm)
+    reserve_input(rate);
+    if (!input_pcm)
         fail("采集不可用，检查声卡或采样率");
     else {
-        stream(pcm, rate);
-        pcm_close(pcm);
+        stream(input_pcm, rate);
+        /* Drop the DMA queue, including pre-roll, but retain the codec handle. */
+        if (pcm_stop(input_pcm) != 0 || failed)
+            release_input();
     }
     pthread_mutex_lock(&lock);
     meter.done = true;
@@ -363,7 +399,7 @@ static void *audio_loop(void *unused)
 void stop_audio(bool drop)
 {
     if (listening) {
-        music_audio_destroy(&player);
+        music_audio_stop(&player);
         listening = false;
         return;
     }
@@ -373,6 +409,13 @@ void stop_audio(bool drop)
     stop = true;
     pthread_join(worker, NULL);
     active = false;
+}
+
+void shutdown_audio(void)
+{
+    stop_audio(false);
+    release_input();
+    release_player();
 }
 
 void start_audio(Operation op, Settings settings, Clip clip)
@@ -398,16 +441,22 @@ void start_audio(Operation op, Settings settings, Clip clip)
         char path[128];
         snprintf(path, sizeof path, REC_DIR "/REC_%04u.wav", clip.id);
         char *tracks[] = {path};
-        music_audio_init(&player, PLAY_MODE_NORMAL);
+        release_input();
+        if (!player_ready) {
+            music_audio_init(&player, PLAY_MODE_NORMAL);
+            player.keep_pcm = true;
+            player_ready = true;
+        }
         player.volume = volume;
         listening = music_audio_play_queue(&player, tracks, 1, 0, 0);
         if (!listening) {
-            music_audio_destroy(&player);
+            release_player();
             meter.done = true;
             meter.error = "无法启动试听";
         }
         return;
     }
+    release_player();
     active = pthread_create(&worker, NULL, audio_loop, NULL) == 0;
     if (!active) {
         meter.done = true;

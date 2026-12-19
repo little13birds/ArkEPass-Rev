@@ -1,12 +1,12 @@
 {
   "version": 2,
-  "app_ver": 7,
+  "app_ver": 8,
   "name": "录音机",
   "uuid": "082fa930-f612-48b1-8d17-5202e14683fb",
   "description": "麦克风录音与试听",
   "icon": "icon.png",
   "executable": {
-    "file": "recorder-v7"
+    "file": "recorder-v8"
   },
   "type": "fg",
   "screens": [

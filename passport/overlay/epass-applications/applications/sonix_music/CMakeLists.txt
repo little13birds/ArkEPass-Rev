@@ -130,7 +130,7 @@ add_executable(sonix_music
   src/library/state.c
   src/library/sleep_timer.c
   "${IMAGE_PORT}/platform.c")
-set_target_properties(sonix_music PROPERTIES OUTPUT_NAME sonix_music-v10)
+set_target_properties(sonix_music PROPERTIES OUTPUT_NAME sonix_music-v11)
 target_compile_features(sonix_music PRIVATE c_std_11)
 target_compile_options(sonix_music PRIVATE -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Wpedantic)
 set_source_files_properties(
@@ -167,8 +167,8 @@ target_link_libraries(sonix_music PRIVATE
   PNG::PNG
   "${TINYALSA_LIBRARY}")
 
-install(TARGETS sonix_music DESTINATION sonix_music-v10 COMPONENT applications)
-install(FILES appconfig.json icon.png font.otf DESTINATION sonix_music-v10 COMPONENT applications)
-install(FILES "${MUSIC_VENDOR}/LICENSE" DESTINATION sonix_music-v10 RENAME miniaudio-LICENSE
+install(TARGETS sonix_music DESTINATION sonix_music-v11 COMPONENT applications)
+install(FILES appconfig.json icon.png font.otf DESTINATION sonix_music-v11 COMPONENT applications)
+install(FILES "${MUSIC_VENDOR}/LICENSE" DESTINATION sonix_music-v11 RENAME miniaudio-LICENSE
   COMPONENT applications)
-install(FILES LICENSE.Sonix DESTINATION sonix_music-v10 COMPONENT applications)
+install(FILES LICENSE.Sonix LICENSE.font DESTINATION sonix_music-v11 COMPONENT applications)

@@ -1,0 +1,68 @@
+--- a/src/apps/apps.c
++++ b/src/apps/apps.c
+@@ -40,6 +40,49 @@
+ #endif
+ }
+ 
++/* Put built-in tools first without changing the relative order of other apps.
++ * Called before exposing either a fresh scan or a hotplug rescan to the UI. */
++static void prioritize_passport_apps(apps_t *apps)
++{
++    static const char *const order[] = {
++        "01fdbddb-4d5d-40af-b9c4-d5d3616a6d0a", /* sonix_music */
++        "5794ae54-c5b6-4d78-8cdd-6cb5fa4f48d2", /* video_player */
++        "082fa930-f612-48b1-8d17-5202e14683fb", /* recorder */
++        "3741b07c-f724-46d9-807f-6103c19d2754", /* imu_cube */
++        "7b9a43d2-6b2f-4e8d-9d40-2f89f1c3a501", /* wallpaper_3d */
++    };
++    int next = 0;
++    for (unsigned n = 0; n < sizeof(order)/sizeof(order[0]); ++n) {
++        uuid_t uuid;
++        if (uuid_parse(order[n], &uuid) != 0)
++            continue;
++        for (int i = next; i < apps->app_count; ++i) {
++            app_entry_t *entry = &apps->apps[i];
++            if (entry->source != APP_SOURCE_NAND || !uuid_compare(&entry->uuid, &uuid))
++                continue;
++            app_entry_t tmp = *entry;
++            memmove(&apps->apps[next+1], &apps->apps[next], (i-next)*sizeof(tmp));
++            apps->apps[next++] = tmp;
++            break;
++        }
++    }
++
++    /* Extension handlers point to the old slots. Rebind before renumbering. */
++    app_entry_t *by_old_index[APPS_MAX];
++    for (int i = 0; i < apps->app_count; ++i)
++        by_old_index[apps->apps[i].index] = &apps->apps[i];
++    for (int i = 0; i < apps->extmap.extmap_count; ++i) {
++        apps_extmap_entry_t *e = &apps->extmap.extmap[i];
++        if (e->app) {
++            int slot = (int)(e->app - apps->apps);
++            if (slot >= 0 && slot < apps->app_count)
++                e->app = by_old_index[slot];
++        }
++    }
++    for (int i = 0; i < apps->app_count; ++i)
++        apps->apps[i].index = i;
++}
++
+ int apps_init(apps_t *apps, prts_t *prts) {
+     log_info("==> Apps Initializing...");
+     apps->app_count = 0;
+@@ -53,6 +96,7 @@
+     // SD 热插拔:无条件两边都扫,目录打不开时 apps_cfg_scan 返回 0 是安全空操作。
+     int errcnt = apps_cfg_scan(apps, APPS_DIR, APP_SOURCE_NAND);
+     errcnt += apps_cfg_scan(apps, APPS_DIR_SD, APP_SOURCE_SD);
++    prioritize_passport_apps(apps);
+ 
+     if (errcnt != 0) {
+         log_warn("failed to load apps, error count: %d", errcnt);
+@@ -99,6 +143,7 @@
+     // 目录打不开(SD 未插/已拔)时 apps_cfg_scan 返回 0,是安全的空操作。
+     int errcnt = apps_cfg_scan(apps, APPS_DIR, APP_SOURCE_NAND);
+     errcnt += apps_cfg_scan(apps, APPS_DIR_SD, APP_SOURCE_SD);
++    prioritize_passport_apps(apps);
+ 
+     for (int i = 0; i < apps->app_count; i++) {
+         if (apps->apps[i].type != APP_TYPE_BACKGROUND)

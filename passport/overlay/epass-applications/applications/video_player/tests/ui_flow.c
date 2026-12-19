@@ -108,6 +108,17 @@ static void render(lv_display_t *d, const char *file)
     assert(f && fwrite(buf, 1, sizeof buf, f) == sizeof buf);
     fclose(f);
 }
+static void choose_tile(vp_ui_t *ui, unsigned tile)
+{
+    if (!ui->at_home)
+        tap(ui, VP_KEY_BACK);
+    assert(ui->at_home);
+    for (unsigned n = 0; ui->tile != tile && n < HOME_COUNT; ++n)
+        tap(ui, VP_KEY_NEXT);
+    assert(ui->tile == tile);
+    tap(ui, VP_KEY_ENTER);
+}
+
 int main(void)
 {
     assert(mkdir(VIDEO_DIR, 0700) == 0);
@@ -120,7 +131,12 @@ int main(void)
     mediaplayer_t mp = {0};
     vp_ui_t *ui = vp_ui_create(&p, &mp, NULL);
     tap(ui, VP_KEY_ENTER);
-    assert(!ui->playing && !starts);
+    assert(!ui->at_home && !ui->playing && !starts);
+    tap(ui, VP_KEY_BACK);
+    choose_tile(ui, HOME_LAST);
+    assert(ui->at_home && !starts);
+    tap(ui, VP_KEY_BACK);
+    assert(ui->should_exit);
     vp_ui_destroy(ui);
     const char *names[] = {"01  海边的夏天.mp4", "02  Piano Concert.MP4", "03  午后小镇.mp4",
                            "04  一个比较长的测试文件名称  Full Length Video.mp4"};
@@ -135,7 +151,9 @@ int main(void)
             assert(truncate(file, 52428800) == 0); /* sparse mock movie */
     }
     ui = vp_ui_create(&p, &mp, NULL);
-    assert(ui && ui->files.count == 15);
+    assert(ui && ui->at_home && ui->files.count == 15);
+    render(p.display, "video-home.raw");
+    choose_tile(ui, HOME_FILES);
     for (int i = 0; i < 14; i++)
         tap(ui, VP_KEY_NEXT);
     assert(ui->selected == 14 && ui->picker.first == 4);
@@ -170,29 +188,25 @@ int main(void)
     assert(recent.count == HISTORY_LIMIT && find_seen(&recent, "0.mp4") == -1);
     history_add(&recent, recent.rec[9]);
     assert(recent.count == HISTORY_LIMIT && !strcmp(recent.rec[0].id.name, "12.mp4"));
+    choose_tile(ui, HOME_FILES);
     hold_confirm(ui);
-    tap(ui, VP_KEY_PREV);
-    tap(ui, VP_KEY_ENTER);
     assert(ui->subpage == SHOW_INFO);
     render(p.display, "video-details.raw");
     tap(ui, VP_KEY_BACK);
-    tap(ui, VP_KEY_PREV);
-    tap(ui, VP_KEY_ENTER);
+    choose_tile(ui, HOME_HISTORY);
     assert(ui->subpage == SHOW_HISTORY);
     render(p.display, "recent.raw");
     tap(ui, VP_KEY_ENTER);
     assert(ui->asking && ui->selected == 1);
     tap(ui, VP_KEY_BACK);
-    hold_confirm(ui);
+    choose_tile(ui, HOME_SETTINGS);
+    tap(ui, VP_KEY_PREV);
     tap(ui, VP_KEY_PREV);
     tap(ui, VP_KEY_ENTER);
     tap(ui, VP_KEY_NEXT);
     tap(ui, VP_KEY_ENTER);
     assert(ui->opts.value[OPT_ROT] == 1);
-    tap(ui, VP_KEY_NEXT);
-    tap(ui, VP_KEY_NEXT);
-    tap(ui, VP_KEY_NEXT);
-    tap(ui, VP_KEY_BACK);
+    choose_tile(ui, HOME_FILES);
     render(p.display, "videos.raw");
     tap(ui, VP_KEY_ENTER);
     assert(ui->asking && !ui->playing);
@@ -238,7 +252,7 @@ int main(void)
     for (int i = 1; i < 14; i++)
         tap(ui, VP_KEY_NEXT);
     assert(ui->picker.first == 4 && ui->selected == 14);
-    hold_confirm(ui);
+    choose_tile(ui, HOME_SETTINGS);
     assert(ui->settings && !ui->playing && !ui->editing);
     tap(ui, VP_KEY_ENTER);
     tap(ui, VP_KEY_NEXT);
@@ -264,7 +278,7 @@ int main(void)
     tap(ui, VP_KEY_ENTER);
     tap(ui, VP_KEY_NEXT);
     tap(ui, VP_KEY_ENTER);
-    tap(ui, VP_KEY_BACK);
+    choose_tile(ui, HOME_FILES);
     assert(!ui->settings && !ui->should_exit && ui->picker.first == 4 && ui->selected == 14);
     assert(lv_obj_has_flag(ui->option_values[0], LV_OBJ_FLAG_HIDDEN));
     tap(ui, VP_KEY_ENTER);
@@ -280,7 +294,7 @@ int main(void)
     ui = vp_ui_create(&p, &mp, NULL);
     assert(ui->selected == 14 && ui->opts.value[OPT_END] == END_NEXT &&
            ui->opts.value[OPT_RESUME] == RESUME_AUTO);
-    tap(ui, VP_KEY_ENTER);
+    choose_tile(ui, HOME_LAST);
     assert(ui->playing && position == 48000 && !ui->asking);
     tap(ui, VP_KEY_ENTER);
     tap(ui, VP_KEY_NEXT);
@@ -299,14 +313,14 @@ int main(void)
     tap(ui, VP_KEY_ENTER);
     position = 67000;
     tap(ui, VP_KEY_BACK);
-    hold_confirm(ui);
+    choose_tile(ui, HOME_SETTINGS);
     tap(ui, VP_KEY_NEXT);
     tap(ui, VP_KEY_ENTER);
     tap(ui, VP_KEY_NEXT);
     tap(ui, VP_KEY_ENTER);
     assert(ui->opts.value[OPT_RESUME] == RESUME_NEVER && !ui->saved.ms &&
            access(LAST_VIDEO, F_OK) != 0);
-    tap(ui, VP_KEY_BACK);
+    choose_tile(ui, HOME_FILES);
     tap(ui, VP_KEY_ENTER);
     assert(!ui->asking && ui->playing && !position);
     position = 70000;
@@ -316,17 +330,23 @@ int main(void)
     vp_options_t old = {0};
     assert(epass_replace_file(SETTINGS_FILE, "V1 211\n", 7));
     assert(options_load(SETTINGS_FILE, &old) && old.value[OPT_END] == 2 && !old.value[OPT_ROT]);
+    assert(epass_replace_file(SETTINGS_FILE, "V2 2113\n", 8));
+    assert(options_load(SETTINGS_FILE, &old) && old.value[OPT_ROT] == 3 && !old.value[OPT_SUBS]);
+    old.value[OPT_SUBS] = 1;
+    assert(options_save(SETTINGS_FILE, &old));
+    old = (vp_options_t){0};
+    assert(options_load(SETTINGS_FILE, &old) && old.value[OPT_SUBS] == 1);
     assert(epass_replace_file(SETTINGS_FILE, "V1 999\n", 7));
     ui = vp_ui_create(&p, &mp, NULL);
     assert(!ui->opts.value[0] && !ui->opts.value[1] && !ui->opts.value[2]);
     assert(unlink(SETTINGS_FILE) == 0 && mkdir(SETTINGS_FILE, 0700) == 0);
-    hold_confirm(ui);
+    choose_tile(ui, HOME_SETTINGS);
     tap(ui, VP_KEY_ENTER);
     tap(ui, VP_KEY_NEXT);
     tap(ui, VP_KEY_ENTER);
     assert(ui->opts.value[0] == END_PAUSE && *lv_label_get_text(ui->status));
     assert(rmdir(SETTINGS_FILE) == 0);
-    tap(ui, VP_KEY_BACK);
+    choose_tile(ui, HOME_FILES);
     tap(ui, VP_KEY_ENTER);
     assert(unlink("clips/02  Piano Concert.MP4") == 0);
     ui->opts.value[OPT_END] = END_NEXT;

@@ -6,6 +6,7 @@
 #include "epass_picker.h"
 #include "resume.h"
 #include "settings.h"
+#include "subtitles.h"
 #include "epass_volume_overlay.h"
 #include <limits.h>
 #include <errno.h>
@@ -29,7 +30,14 @@
 #define COLOR_BG 0x181818
 #define COLOR_ACCENT 0x5aa0ff
 
+enum { HOME_FILES, HOME_HISTORY, HOME_LAST, HOME_SETTINGS, HOME_COUNT };
 struct vp_ui {
+    lv_obj_t *subtitle;
+    vp_subtitles_t *subtitles;
+    const char *cue;
+    lv_obj_t *home, *tiles[HOME_COUNT], *home_status;
+    unsigned tile;
+    bool at_home;
     vp_platform_t *platform;
     mediaplayer_t *mp;
     lv_obj_t *list, *controls, *quick, *volume_hint;
@@ -49,7 +57,7 @@ struct vp_ui {
     unsigned subpage, row;
     char info[6][300];
     vp_options_t opts;
-    lv_obj_t *option_values[VIDEO_ITEMS];
+    lv_obj_t *option_values[OPT_COUNT];
     epass_volume_overlay_t volume_ui;
     size_t selected;
     bool playing, external, should_exit, menu, seeking, held_long;
@@ -68,6 +76,9 @@ static void hide(lv_obj_t *obj, bool hidden)
 
 static void show_scene(vp_ui_t *ui)
 {
+    bool captions = ui->playing && ui->cue && !ui->volume_ui.visible && !ui->menu && !ui->seeking &&
+                    !ui->volume_at;
+    hide(ui->subtitle, !captions);
     if (ui->volume_ui.visible) {
         hide(ui->controls, true);
         hide(ui->quick, true);
@@ -77,7 +88,8 @@ static void show_scene(vp_ui_t *ui)
     }
     bool strip = ui->playing && !ui->menu && ui->seeking;
     bool volume = ui->playing && !ui->menu && !strip && ui->volume_at;
-    hide(ui->list, ui->playing);
+    hide(ui->list, ui->playing || ui->at_home);
+    hide(ui->home, !ui->at_home || ui->playing);
     hide(ui->controls, !ui->menu);
     hide(ui->quick, !strip);
     hide(ui->volume_hint, !volume);
@@ -85,6 +97,7 @@ static void show_scene(vp_ui_t *ui)
                                       : ui->menu   ? ui->platform->bar_height
                                       : strip      ? 4
                                       : volume     ? 32
+                                      : captions   ? ui->platform->height * 60 / 640
                                                    : 0);
 }
 
@@ -132,25 +145,23 @@ static const char *setting_name(void *ctx, size_t i)
 static void refresh_settings(vp_ui_t *ui)
 {
     bool zh = ui->font != NULL;
-    epass_picker_refresh(&ui->picker, VIDEO_ITEMS, ui->option, setting_name, ui);
-    for (int i = 0; i < VIDEO_ITEMS; i++) {
-        const char *v = i >= OPT_COUNT ? ">" : option_value(i, ui->opts.value[i], zh);
+    epass_picker_refresh(&ui->picker, OPT_COUNT, ui->option, setting_name, ui);
+    for (int i = 0; i < OPT_COUNT; i++) {
+        const char *v = option_value(i, ui->opts.value[i], zh);
         lv_label_set_text(ui->option_values[i], v);
     }
-    lv_label_set_text(
-        ui->picker.subtitle,
-        option_help(ui->option, ui->option >= OPT_COUNT ? 0 : ui->opts.value[ui->option], zh));
+    lv_label_set_text(ui->picker.subtitle, option_help(ui->option, ui->opts.value[ui->option], zh));
 }
 
 static void settings_page(vp_ui_t *ui, bool on)
 {
     ui->settings = on;
-    for (int i = 0; i < VIDEO_ITEMS; i++)
+    for (int i = 0; i < OPT_COUNT; i++)
         hide(ui->option_values[i], !on);
     ui->held = VP_KEY_NONE;
     epass_key_indicator_clear(&ui->indicator);
     if (on) {
-        ui->saved_first = ui->picker.first;
+        ui->option = OPT_END;
         lv_label_set_text(ui->picker.heading, ui->font ? "视频设置" : "Video settings");
         lv_label_set_text_static(ui->status, "");
         refresh_settings(ui);
@@ -160,7 +171,7 @@ static void settings_page(vp_ui_t *ui, bool on)
         lv_label_set_text(ui->status,
                           ui->scan_failed
                               ? (ui->font ? "无法读取 /sd/video" : "Cannot read /sd/video")
-                          : ui->files.count ? (ui->font ? "长按 3  设置" : "Hold 3 for settings")
+                          : ui->files.count ? (ui->font ? "长按 3  查看详情" : "Hold 3 for details")
                                             : (ui->font ? "暂无视频" : "No videos"));
         refresh_list(ui);
     }
@@ -239,10 +250,13 @@ static void stop_playback(vp_ui_t *ui, bool failed)
     ui->held = VP_KEY_NONE;
     ui->confirm_down = false;
     epass_volume_overlay_hide(&ui->volume_ui);
-    lv_label_set_text(ui->status, ui->font ? "长按 3  设置" : "Hold 3 for settings");
+    lv_label_set_text(ui->status, ui->font ? "长按 3  查看详情" : "Hold 3 for details");
     if (!failed)
         remember(ui);
     mediaplayer_stop(ui->mp);
+    free(ui->subtitles);
+    ui->subtitles = NULL;
+    ui->cue = NULL;
     if (!history_save(&ui->history))
         lv_label_set_text(ui->status, ui->font ? "最近播放保存失败" : "History save failed");
     refresh_list(ui);
@@ -260,6 +274,9 @@ static void stop_playback(vp_ui_t *ui, bool failed)
 static bool start_playback(vp_ui_t *ui, const char *path)
 {
     epass_key_indicator_clear(&ui->indicator);
+    free(ui->subtitles);
+    ui->cue = NULL;
+    ui->subtitles = ui->opts.value[OPT_SUBS] ? NULL : srt_load(path);
     ui->mp->orientation = ui->opts.value[OPT_ROT];
     if (mediaplayer_play_video(ui->mp, path) < 0) {
         stop_playback(ui, true);
@@ -338,10 +355,10 @@ static void refresh_subpage(vp_ui_t *ui)
                                                      : (zh ? "暂无播放记录" : "No history"));
 }
 
-static void open_subpage(vp_ui_t *ui)
+static void open_subpage(vp_ui_t *ui, unsigned page)
 {
     bool zh = ui->font != NULL;
-    if (ui->option == SHOW_INFO) {
+    if (page == SHOW_INFO) {
         vp_bookmark_t b;
         char path[PATH_MAX];
         if (!ui->files.count)
@@ -371,13 +388,38 @@ static void open_subpage(vp_ui_t *ui)
         }
         strcpy(ui->info[5], VIDEO_DIR);
     }
+    if (page == SHOW_INFO)
+        ui->saved_first = ui->picker.first;
     epass_key_indicator_clear(&ui->indicator);
-    ui->subpage = ui->option;
+    ui->subpage = page;
     ui->row = 0;
-    for (int i = 0; i < VIDEO_ITEMS; i++)
+    for (int i = 0; i < OPT_COUNT; i++)
         hide(ui->option_values[i], true);
     lv_label_set_text_static(ui->status, "");
     refresh_subpage(ui);
+}
+
+static void focus_tile(vp_ui_t *ui)
+{
+    for (unsigned i = 0; i < HOME_COUNT; ++i) {
+        bool selected = ui->tile == i;
+        lv_obj_set_style_bg_color(ui->tiles[i], lv_color_hex(selected ? 0x24354a : 0x303030), 0);
+        lv_obj_set_style_border_width(ui->tiles[i], selected ? 2 : 0, 0);
+    }
+}
+
+static void show_home(vp_ui_t *ui)
+{
+    if (!ui->settings && !ui->subpage)
+        ui->saved_first = ui->picker.first;
+    ui->at_home = true;
+    ui->settings = ui->confirm_down = false;
+    ui->held = VP_KEY_NONE;
+    ui->subpage = 0;
+    epass_key_indicator_clear(&ui->indicator);
+    lv_label_set_text_static(ui->home_status, "");
+    focus_tile(ui);
+    show_scene(ui);
 }
 
 static void sub_key(vp_ui_t *ui, vp_key_t key, int dir)
@@ -387,12 +429,12 @@ static void sub_key(vp_ui_t *ui, vp_key_t key, int dir)
         ui->row = (ui->row + n + dir) % n;
         refresh_subpage(ui);
     } else if (key == VP_KEY_BACK) {
-        ui->subpage = 0;
-        for (int i = 0; i < VIDEO_ITEMS; i++)
-            hide(ui->option_values[i], false);
-        lv_label_set_text(ui->picker.heading, ui->font ? "视频设置" : "Video settings");
-        lv_label_set_text_static(ui->status, "");
-        refresh_settings(ui);
+        if (ui->subpage == SHOW_HISTORY)
+            show_home(ui);
+        else {
+            ui->subpage = 0;
+            settings_page(ui, false);
+        }
     } else if (key == VP_KEY_ENTER && n) {
         if (ui->subpage == SHOW_HISTORY) {
             vp_bookmark_t *b = &ui->history.rec[ui->row].id;
@@ -403,15 +445,42 @@ static void sub_key(vp_ui_t *ui, vp_key_t key, int dir)
                 lv_label_set_text(ui->status, ui->font ? "文件已变更" : "File changed");
                 return;
             }
-            for (size_t i = 0; i < ui->files.count; i++)
-                if (!strcmp(b->name, file_name(ui, i))) {
-                    ui->selected = i;
-                    break;
-                }
+            size_t i = 0;
+            while (i < ui->files.count && strcmp(b->name, file_name(ui, i)))
+                ++i;
+            if (i == ui->files.count) {
+                lv_label_set_text(ui->status, ui->font ? "文件已失效" : "Unavailable");
+                return;
+            }
+            ui->selected = i;
         }
         ui->subpage = 0;
         settings_page(ui, false);
         open_selected(ui, false);
+    }
+}
+
+static void home_key(vp_ui_t *ui, vp_key_t key, int dir)
+{
+    if (dir) {
+        ui->tile = (ui->tile + HOME_COUNT + dir) % HOME_COUNT;
+        lv_label_set_text_static(ui->home_status, "");
+        focus_tile(ui);
+    } else if (key == VP_KEY_BACK) {
+        ui->should_exit = true;
+    } else if (key == VP_KEY_ENTER) {
+        if (ui->tile == HOME_LAST && !ui->history.count) {
+            lv_label_set_text(ui->home_status, ui->font ? "暂无播放记录" : "No history");
+            return;
+        }
+        ui->at_home = false;
+        settings_page(ui, ui->tile == HOME_SETTINGS);
+        show_scene(ui);
+        if (ui->tile == HOME_HISTORY || ui->tile == HOME_LAST) {
+            open_subpage(ui, SHOW_HISTORY);
+            if (ui->tile == HOME_LAST)
+                sub_key(ui, VP_KEY_ENTER, 0);
+        }
     }
 }
 
@@ -464,7 +533,7 @@ static void move_list(vp_ui_t *ui, int dir)
 {
     size_t old = ui->selected;
     if (ui->settings) {
-        ui->option = (ui->option + VIDEO_ITEMS + dir) % VIDEO_ITEMS;
+        ui->option = (ui->option + OPT_COUNT + dir) % OPT_COUNT;
         refresh_settings(ui);
         return;
     }
@@ -481,7 +550,7 @@ static void long_confirm(vp_ui_t *ui)
     ui->confirm_down = false;
     ui->held = VP_KEY_NONE;
     if (!ui->playing) {
-        settings_page(ui, true);
+        open_subpage(ui, SHOW_INFO);
         return;
     }
     commit_seek(ui);
@@ -501,6 +570,17 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
             show_scene(ui);
         return;
     }
+    if (ui->at_home) {
+        if (ui->font)
+            epass_key_indicator_event(&ui->indicator, &e,
+                                      dir                       ? (dir < 0 ? "上一项" : "下一项")
+                                      : ev->key == VP_KEY_ENTER ? "打开"
+                                                                : "退出",
+                                      NULL, HOLD_MS);
+        if (ev->pressed)
+            home_key(ui, ev->key, dir);
+        return;
+    }
     if (ui->subpage) {
         if (ev->pressed)
             sub_key(ui, ev->key, dir);
@@ -508,18 +588,17 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
     }
     bool prompt = ui->asking || ui->editing;
     if (!ui->playing && ui->font) {
-        const char *action = dir ? (prompt    ? "切换"
-                                    : dir < 0 ? "上一项"
-                                              : "下一项")
-                             : ev->key == VP_KEY_ENTER
-                                 ? (prompt         ? "确认"
-                                    : ui->settings ? (ui->option >= OPT_COUNT ? "打开" : "修改")
-                                                   : "播放")
-                             : prompt ? "取消"
-                                      : "返回";
+        const char *action = dir                       ? (prompt    ? "切换"
+                                                          : dir < 0 ? "上一项"
+                                                                    : "下一项")
+                             : ev->key == VP_KEY_ENTER ? (prompt         ? "确认"
+                                                          : ui->settings ? "修改"
+                                                                         : "播放")
+                             : prompt                  ? "取消"
+                                                       : "返回";
         const char *hold = prompt                                     ? NULL
                            : dir                                      ? "连续选择"
-                           : ev->key == VP_KEY_ENTER && !ui->settings ? "设置"
+                           : ev->key == VP_KEY_ENTER && !ui->settings ? "详情"
                                                                       : NULL;
         epass_key_indicator_event(&ui->indicator, &e, action, hold,
                                   dir ? HOLD_MS : CONFIRM_HOLD_MS);
@@ -552,9 +631,7 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
     if (ev->key == VP_KEY_ENTER) {
         if (ev->pressed) {
             ui->held = VP_KEY_NONE;
-            if (ui->settings && ui->option >= OPT_COUNT)
-                open_subpage(ui);
-            else if (ui->settings)
+            if (ui->settings)
                 edit_option(ui);
             else {
                 ui->confirm_at = lv_tick_get();
@@ -597,10 +674,8 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
         }
         ui->held = VP_KEY_NONE;
         if (ev->key == VP_KEY_BACK) {
-            if (ui->settings)
-                settings_page(ui, false);
-            else if (!ui->playing)
-                ui->should_exit = true;
+            if (!ui->playing)
+                show_home(ui);
             else if (ui->menu || ui->seeking) {
                 ui->menu = ui->seeking = false;
                 show_scene(ui);
@@ -714,6 +789,15 @@ void vp_ui_tick(vp_ui_t *ui)
         ui->volume_at = 0;
         show_scene(ui);
     }
+    if (ui->playing && ui->subtitles) {
+        const char *cue = srt_at(ui->subtitles, mediaplayer_get_position_ms(ui->mp));
+        if (cue != ui->cue) {
+            ui->cue = cue;
+            if (cue)
+                lv_label_set_text(ui->subtitle, cue);
+            show_scene(ui);
+        }
+    }
     if (ui->menu)
         update_progress(ui);
 }
@@ -779,11 +863,38 @@ vp_ui_t *vp_ui_create(vp_platform_t *platform, mediaplayer_t *mp, const char *pa
 #endif
     const lv_font_t *body = ui->font ? ui->font : LV_FONT_DEFAULT;
     const lv_font_t *mini = ui->mini ? ui->mini : body;
+    ui->home = panel(screen, width, height);
+    epass_caption(ui->home, body, 0xffffff, width / 20, height / 40, width * 9 / 10, height / 16,
+                  ui->font ? "视频播放器" : "Videos");
+    const char *const names[][2] = {{"Videos", "视频列表"},
+                                    {"Recent", "最近播放"},
+                                    {"Last video", "上次播放"},
+                                    {"Settings", "设置"}};
+    static const char *const icons[] = {LV_SYMBOL_VIDEO, LV_SYMBOL_LIST, LV_SYMBOL_PLAY,
+                                        LV_SYMBOL_SETTINGS};
+    int w = width * 153 / 360, h = height * 146 / 640;
+    for (unsigned i = 0; i < HOME_COUNT; ++i) {
+        lv_obj_t *tile = ui->tiles[i] = panel(ui->home, w, h);
+        lv_obj_set_pos(tile, width * (20 + 167 * (i % 2)) / 360,
+                       height * (76 + 160 * (i / 2)) / 640);
+        lv_obj_set_style_radius(tile, 12, 0);
+        lv_obj_set_style_border_color(tile, lv_color_hex(0x9bc8ff), 0);
+        lv_obj_t *icon = label(tile, icons[i]);
+        lv_obj_set_style_text_color(icon, lv_color_hex(0x9bc8ff), 0);
+        lv_obj_align(icon, LV_ALIGN_CENTER, 0, -h / 7);
+        lv_obj_t *title =
+            epass_caption(tile, body, 0xffffff, 0, 0, w - 8, h / 4, names[i][ui->font != NULL]);
+        lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(title, LV_ALIGN_CENTER, 0, h / 5);
+    }
+    ui->home_status = epass_caption(ui->home, mini, 0xb6beca, width / 20, height * 9 / 10,
+                                    width * 9 / 10, height / 16, "");
+    hide(ui->home, true);
     epass_picker_init(&ui->picker, screen, width, height, ui->font ? "视频播放器" : "Videos", body,
                       mini);
     ui->list = ui->picker.root;
     ui->status = ui->picker.status;
-    for (int i = 0; i < VIDEO_ITEMS; i++) {
+    for (int i = 0; i < OPT_COUNT; i++) {
         ui->option_values[i] =
             epass_caption(ui->picker.row[i], body, 0x9bc8ff, width * 155 / 360, height * 4 / 640,
                           width * 169 / 360, height * 29 / 640, "");
@@ -794,6 +905,11 @@ vp_ui_t *vp_ui_create(vp_platform_t *platform, mediaplayer_t *mp, const char *pa
         width, height, body, mini, &ui->prompt, &ui->title, &ui->value, &ui->desc,
         ui->font ? "1 / 2  切换    3  确认    4  取消" : "1 / 2  Select    3  OK    4  Back");
     epass_key_indicator_init(&ui->indicator, body, mini);
+    ui->subtitle = epass_caption(screen, body, 0xffffff, width / 40, height * 4 / 640,
+                                 width * 19 / 20, height * 54 / 640, "");
+    lv_label_set_long_mode(ui->subtitle, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_set_style_text_align(ui->subtitle, LV_TEXT_ALIGN_CENTER, 0);
+    hide(ui->subtitle, true);
     ui->controls = panel(screen, width, platform->bar_height);
     ui->action = label(ui->controls, LV_SYMBOL_PAUSE);
     lv_obj_align(ui->action, LV_ALIGN_TOP_LEFT, 20, platform->bar_height / 4);
@@ -832,12 +948,12 @@ vp_ui_t *vp_ui_create(vp_platform_t *platform, mediaplayer_t *mp, const char *pa
     if (ui->files.count)
         history_load(&ui->history, &ui->files);
     if (ui->files.count)
-        lv_label_set_text(ui->status, ui->font ? "长按 3  设置" : "Hold 3 for settings");
+        lv_label_set_text(ui->status, ui->font ? "长按 3  查看详情" : "Hold 3 for details");
     refresh_list(ui);
     if (path)
         start_playback(ui, path);
     else
-        show_scene(ui);
+        show_home(ui);
     return ui;
 }
 
@@ -857,5 +973,6 @@ void vp_ui_destroy(vp_ui_t *ui)
     if (ui->font)
         lv_freetype_font_delete(ui->font);
     epass_files_clear(&ui->files);
+    free(ui->subtitles);
     free(ui);
 }
