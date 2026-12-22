@@ -72,6 +72,11 @@ if [[ $# == 3 ]]; then
         if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$order_patch" >/dev/null 2>&1; then
             patch --forward -p1 -d "$drm_app_build" <"$order_patch"
         fi
+        credit_patch="$root/firmware/prts-project-credit.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$credit_patch" >/dev/null 2>&1; then
+            patch --dry-run --forward -p1 -d "$drm_app_build" <"$credit_patch"
+            patch --forward -p1 -d "$drm_app_build" <"$credit_patch"
+        fi
         faad_build="$build/applications/sonix_music/vendor/faad2"
         "$cmake" -S "$drm_app_build" -B "$drm_app_build" \
             -DPASSPORT_AUDIO_APP_SOURCE="$apps/applications" -DPASSPORT_FAAD_BUILD="$faad_build"
@@ -116,6 +121,10 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
             python3 "$6" rootfs/preinit
         fi
         sh -n rootfs/preinit
+        install -D -m 0644 "$7/NOTICE.md" rootfs/usr/share/doc/arkepass-rev/NOTICE.md
+        if [[ -n "$5" && -f "$5/COPYING" ]]; then
+            install -m 0644 "$5/COPYING" rootfs/usr/share/doc/arkepass-rev/COPYING.launcher
+        fi
         test "$(cat rootfs/etc/passport-revision)" = "$1"
         test -f rootfs/lib/modules/5.4.99/kernel/sound/soc/codecs/passport-tac5242.ko
         test -x rootfs/etc/init.d/S18passport-hw
@@ -183,7 +192,7 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
         fi
         mkfs.ubifs -x lzo -F -m 2048 -e 126976 -c 199 -o rootfs_ubifs.img -r rootfs
         ubinize -o out/rootfs_ubi.img -m 2048 -p 131072 -O 2048 -s 2048 ubinize-rootfs.cfg
-    ' _ "$rev" "$app_stage" "$motion_module" "$host" "${drm_app_build:-}" "$root/firmware/patch-preinit-music-v6.py"
+    ' _ "$rev" "$app_stage" "$motion_module" "$host" "${drm_app_build:-}" "$root/firmware/patch-preinit-music-v6.py" "$root/firmware"
 )
 # Build the FIT from the current kernel, including local display driver fixes.
 cp "$stock/images/kernel.its" "$work/kernel.its"

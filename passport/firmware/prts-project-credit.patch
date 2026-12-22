@@ -1,0 +1,98 @@
+--- a/src/config.h
++++ b/src/config.h
+@@ -23,14 +23,21 @@
+     "        @#   %@@@@@        Engineering Dept.\n" \
+     "           =:=        \n"
+ 
++#define APP_PROJECT_NAME "ArkEPass-Rev"
++#define APP_FORK_URL "https://github.com/little13birds/ArkEPass-Rev"
++#define APP_ORIGINAL_URL "https://github.com/rhodesepass"
++#define APP_CREDIT_SHORT \
++    "改版作者 littlebird\n" \
++    "Original: Rhodes E-Pass / 白银 等\n"
+ #define APP_ABOUT_MSG \
+-    "基于LVGL和寄存器魔法的方舟通行证展示程序\n" \
+-    "电子通行证 Contributers 2026 GPLV3\n" \
+-    "白银 伊卡洛斯sama 薄云 Et al.\n" \
+-    "https://github.com/rhodesepass\n" \
+-    "电子通行证是白银个人业余时间设计的一款开源的自由硬件，人人均可复刻，" \
+-    "与鹰角网络没有任何直接或间接的关联。相关游戏素材版权属于鹰角网络。\n"\
+-    "本设计方案按“原样”提供，不附带任何形式的明示或默示担保。白银不对使用本设计方案造成的任何索赔、损害或其他责任承担责任。" 
++    APP_PROJECT_NAME "\n" APP_CREDIT_SHORT \
++    APP_FORK_URL "\n" \
++    "Original: 白银 伊卡洛斯sama 薄云 Et al.\n" \
++    APP_ORIGINAL_URL "\n" \
++    "桌面软件 GPLv3 · 硬件 CERN-OHL-P-2.0\n" \
++    "音乐界面源自 SonixOS (GPLv3)\n" \
++    "与鹰角网络无关联，游戏素材版权归原权利人。\n" \
++    "开源设计按原样提供，无任何担保。\n"
+ 
+ #define APP_VERSION EPASS_GIT_TAG
+ #define APP_VERSION_STRING (APP_VERSION "_" EPASS_GIT_VERSION)
+--- a/src/ui_screens/screens/screen_mainmenu.c
++++ b/src/ui_screens/screens/screen_mainmenu.c
+@@ -10,6 +10,7 @@
+ #include "ui/font_registry.h"
+ #include "utils/log.h"
+ #include "icons.h"
++#include "config.h"
+ 
+ #define PX_BTN_ICON 55
+ 
+@@ -131,9 +132,11 @@
+         lv_obj_t *o = lv_label_create(root);
+         lv_obj_set_pos(o, S(25), S(385));
+         add_style_label_small(o);
+-        lv_label_set_text(o,
+-            "电子通行证播放程序\n罗德岛工程部 白银 <inapp@iccmc.cc> Et al.2026 \n"
+-            "本项目是开源的自由硬件.不带任何形式的保证.\n github.com/rhodesepass");
++        lv_obj_set_width(o, S(310));
++        lv_label_set_long_mode(o, LV_LABEL_LONG_WRAP);
++        lv_label_set_text(o, APP_PROJECT_NAME "\n" APP_CREDIT_SHORT
++            APP_FORK_URL "\n"
++            "开源设计按原样提供，无担保。");
+     }
+ 
+     return root;
+--- a/src/ui_screens/screens/screen_settings.c
++++ b/src/ui_screens/screens/screen_settings.c
+@@ -8,6 +8,7 @@
+ #include "ui/font_registry.h"
+ #include "ui/ui_theme.h"
+ #include "utils/log.h"
++#include "config.h"
+ 
+ #include <stdio.h>
+ 
+@@ -84,6 +85,14 @@
+                                  theme_options(), ui_backend_theme_get(), on_theme);
+ 
+ 
++    lv_obj_t *credit = lv_label_create(root);
++    lv_obj_set_pos(credit, S(23), S(355));
++    lv_obj_set_width(credit, S(316));
++    add_style_label_small(credit);
++    lv_label_set_long_mode(credit, LV_LABEL_LONG_WRAP);
++    lv_label_set_text(credit, APP_PROJECT_NAME "\n" APP_CREDIT_SHORT
++                      APP_FORK_URL);
++
+     ui_text_button(root, 23, 513, 316, 52, UI_SEM_DANGER, "重置USB模式", on_usb_reset);
+     ui_text_button(root, 23, 574, 316, 51, UI_SEM_DEFAULT, "返回", on_back);
+ 
+--- a/src/ui_screens/platform/ui_backend_device.c
++++ b/src/ui_screens/platform/ui_backend_device.c
+@@ -346,12 +346,12 @@
+     read_head_lines("/proc/meminfo", mem, sizeof(mem), 3);
+     read_head_lines("/etc/os-release", os, sizeof(os), 2);
+     snprintf(buf, sizeof(buf),
+-             "罗德岛电子通行认证程序-代号:%s\n"
++             APP_PROJECT_NAME " · %s\n"
+              "版本号: %s 校验码: %08X\n"
+              "程序生成时间: %s\n"
+              "%s%s%s",
+              APP_SUBCODENAME, APP_VERSION_STRING, crc32_file("/proc/self/exe"),
+-             COMPILE_TIME, mem, os, APP_ABOUT_MSG);
++             COMPILE_TIME, APP_ABOUT_MSG, mem, os);
+     return buf;
+ }
+ 

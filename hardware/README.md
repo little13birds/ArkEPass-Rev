@@ -1,5 +1,7 @@
 # 通行证扩展板
 
+改版作者 littlebird · [ArkEPass-Rev Fork](https://github.com/little13birds/ArkEPass-Rev) · Original [Rhodes E-Pass](https://github.com/rhodesepass)。
+
 基于 [Rhodes E-Pass v0.6 0603](https://github.com/rhodesepass/hardware/tree/jlc0.6) 修改。硬件沿用 [CERN-OHL-P-2.0](LICENSE)。改动包括 TAC5242 耳机与麦克风、LSM6DS3TR-C 姿态传感器、调试接口和电池采样。用嘉立创 EDA 专业版打开对应目录的 epro2，选择含有 `_v0.6_0603_imu_codec` 的设计及对应 PCB。新制板优先选择 **rev2**。
 
 | 版本 | 设计资料 | LRCLK | 电池采样 |

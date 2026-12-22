@@ -1,5 +1,8 @@
 # ArkEPass-Rev · 电子通行证改版
 
+**改版作者：littlebird** · [ArkEPass-Rev Fork](https://github.com/little13birds/ArkEPass-Rev)  
+**Original：[Rhodes E-Pass](https://github.com/rhodesepass)**（白银、伊卡洛斯sama、薄云及贡献者）
+
 给 Rhodes E-Pass 加上耳机、麦克风和六轴姿态传感器。用机身上的四个按键就能搜歌、看带字幕的视频、录音，再转动通行证，让壁纸跟着视角移动。
 
 **[选择 PCB 与 BOM](hardware/README.md) · [编译固件](passport/README.md) · [浏览应用源码](passport/overlay/epass-applications/applications/)**
@@ -35,4 +38,4 @@
 
 这是基于 [Rhodes E-Pass Buildroot a3.0-rc2](https://github.com/rhodesepass/buildroot/tree/a3.0-rc2) 和 [v0.6 硬件](https://github.com/rhodesepass/hardware/tree/jlc0.6) 的社区改版。根目录保留 Buildroot 构建树，改动集中在 [hardware/](hardware/) 和 [passport/](passport/)。
 
-[上游 SDK 原始说明](UPSTREAM.md) · [Buildroot 许可](COPYING) · [硬件许可](hardware/LICENSE) · [应用与第三方来源](passport/README.md#来源与许可)
+[项目署名与许可说明](passport/firmware/NOTICE.md) · [上游 SDK 原始说明](UPSTREAM.md) · [Buildroot 许可](COPYING) · [硬件许可](hardware/LICENSE) · [应用与第三方来源](passport/README.md#来源与许可)

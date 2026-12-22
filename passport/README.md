@@ -58,4 +58,6 @@ bash firmware/build-nand.sh --rev "$rev" --with-apps
 
 ## 来源与许可
 
+改版作者及维护者 littlebird（[ArkEPass-Rev Fork](https://github.com/little13birds/ArkEPass-Rev)）。Original 为 [Rhodes E-Pass](https://github.com/rhodesepass)，原作者白银、伊卡洛斯sama、薄云及其他贡献者。完整署名见 [项目来源与许可](firmware/NOTICE.md)。
+
 Buildroot 基线 `2253465f885e7a51669b477db40261ddfeae2b1c`。应用覆盖层基于 [epass-applications](https://github.com/rhodesepass/epass-applications)，桌面补丁针对 [drm_app_neo](https://github.com/rhodesepass/drm_app_neo/tree/da86dacbb492e3df4c5e10d601cf140d8cf622a9)。音乐界面移植自 SonixOS，见 [许可证](overlay/epass-applications/applications/sonix_music/LICENSE.Sonix)。检索读音数据来自 Unicode Unihan 和 [EDRDG KANJIDIC2](https://www.edrdg.org/wiki/index.php/KANJIDIC_Project)，读音表经提取、转写与合并，相关派生数据沿用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。第三方源码、数据及字体保留各自许可证与署名。
