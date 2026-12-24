@@ -1,3 +1,5 @@
+#include <string.h>
+#include "epass_storage.h"
 #include "epass_game.h"
 #include "scene.h"
 #include "sensor.h"
@@ -31,17 +33,14 @@ typedef struct {
     bool skip_key_held;
     uint64_t debug_next_draw;
     uint64_t debug_since;
-    quat_t debug_orientation;
+    quat_t debug_orientation, reference;
     uint64_t ok_down_ms;
+    bool arrow_down[2], arrow_repeat[2];
     bool ok_was_down;
     bool ok_long_fired;
 } app_t;
 
-/* Map LSM6DS3TR-C (U9, back side of screen, +90 deg) to screen frame (R=+X, G=+Y, B=+Z, det=+1). */
-static vec3_t sensor_to_board(vec3_t v)
-{
-    return (vec3_t){-v.y, v.x, v.z};
-}
+
 
 static void stop_running(int signal_number)
 {
@@ -59,6 +58,7 @@ static void sample_imu(app_t *app, uint64_t now)
             return;
         attitude_reset(&app->attitude);
         app->view.calibration_skipped = false;
+        app->view.relative = app->view.locked = false;
         app->previous_sample = 0;
         app->view.debug_samples = 0;
     }
@@ -96,6 +96,14 @@ static void sample_imu(app_t *app, uint64_t now)
         app->view.gyro_sum.y += board_gyro.y - app->attitude.bias.y;
         app->view.gyro_sum.z += board_gyro.z - app->attitude.bias.z;
     }
+}
+
+static void short_ok(app_t *app)
+{
+    if (!app->view.tool)
+        app->view.auto_recenter = !app->view.auto_recenter;
+    else if (app->view.online && app->attitude.ready)
+        app->view.locked = !app->view.locked;
 }
 
 static bool process_imu_keys(app_t *app, uint64_t now)
@@ -141,21 +149,33 @@ static bool process_imu_keys(app_t *app, uint64_t now)
     }
     if (app->view.show_data)
         return true;
-    if ((game_key_pressed(&app->platform, GAME_KEY_UP) ||
-         game_key_repeated(&app->platform, GAME_KEY_UP)) &&
-        app->recenter_speed_idx + 1 < RECENTER_SPEED_COUNT) {
-        ++app->recenter_speed_idx;
-        app->view.recenter_speed = RECENTER_SPEEDS[app->recenter_speed_idx];
-    }
-    if ((game_key_pressed(&app->platform, GAME_KEY_DOWN) ||
-         game_key_repeated(&app->platform, GAME_KEY_DOWN)) &&
-        app->recenter_speed_idx > 0) {
-        --app->recenter_speed_idx;
-        app->view.recenter_speed = RECENTER_SPEEDS[app->recenter_speed_idx];
+    for (int i = 0; i < 2; ++i) {
+        int key = i ? GAME_KEY_DOWN : GAME_KEY_UP;
+        if (game_key_pressed(&app->platform, key)) {
+            app->arrow_down[i] = true;
+            app->arrow_repeat[i] = false;
+        }
+        if (!app->arrow_down[i])
+            continue;
+        if (!app->view.tool && game_key_repeated(&app->platform, key) &&
+            !game_key_pressed(&app->platform, key)) {
+            app->arrow_repeat[i] = true;
+            int speed = (int)app->recenter_speed_idx + (i ? -1 : 1);
+            if (speed >= 0 && speed < (int)RECENTER_SPEED_COUNT)
+                app->recenter_speed_idx = (size_t)speed;
+            app->view.recenter_speed = RECENTER_SPEEDS[app->recenter_speed_idx];
+        }
+        if (!game_key_down(&app->platform, key)) {
+            app->arrow_down[i] = false;
+            if (!app->arrow_repeat[i]) {
+                app->view.tool = (app->view.tool + (i ? 1 : 2)) % 3;
+                app->view.locked = app->view.relative = false;
+            }
+        }
     }
     if (ok_pressed && !ok_down) {
         /* Complete tap within one frame: toggle recenter immediately */
-        app->view.auto_recenter = !app->view.auto_recenter;
+        short_ok(app);
         app->last_recenter_ms = now;
         app->ok_was_down = false;
         app->ok_long_fired = false;
@@ -166,12 +186,19 @@ static bool process_imu_keys(app_t *app, uint64_t now)
             app->ok_long_fired = false;
         } else if (!app->ok_long_fired && (now - app->ok_down_ms >= KEY3_LONG_MS)) {
             app->ok_long_fired = true;
-            app->view.observer_mode = !app->view.observer_mode;
+            if (!app->view.tool)
+                app->view.observer_mode = !app->view.observer_mode;
+            else if (app->view.online && app->attitude.ready) {
+                app->view.locked = false;
+                app->view.relative = !app->view.relative;
+                if (app->view.relative)
+                    app->reference = quat_conjugate(app->attitude.rotation);
+            }
         }
     } else if (app->ok_was_down) {
         app->ok_was_down = false;
         if (!app->ok_long_fired) {
-            app->view.auto_recenter = !app->view.auto_recenter;
+            short_ok(app);
             app->last_recenter_ms = now;
         }
         app->ok_long_fired = false;
@@ -197,6 +224,11 @@ static bool tick(void *userdata)
     app->next_frame = now + FRAME_INTERVAL_MS;
 
     sample_imu(app, now);
+    if (app->view.tool && !app->view.locked && app->attitude.ready) {
+        attitude_t pose = app->attitude;
+        pose.zero = app->reference;
+        app->view.tilt = attitude_tilt(app->view.relative ? attitude_relative(&pose) : pose.rotation);
+    }
     if (app->view.auto_recenter && app->view.online && app->attitude.ready) {
         float rec_dt = app->last_recenter_ms ? (float)(now - app->last_recenter_ms) / 1000.0f : 0.0f;
         if (rec_dt > 0.1f)
@@ -227,6 +259,23 @@ int main(void)
     app.view.recenter_speed = RECENTER_SPEEDS[app.recenter_speed_idx];
     app.view.observer_mode = true;
     app.view.auto_recenter = true;
+    const char *prefs = "/sd/.passport-imu";
+    char before[48], after[48];
+    FILE *file = fopen(prefs, "r");
+    unsigned tool, speed, observer, rec;
+    if (file) {
+        if (fscanf(file, "V1 %u %u %u %u", &tool, &speed, &observer, &rec) == 4 &&
+            tool < 3 && speed < RECENTER_SPEED_COUNT && observer <= 1 && rec <= 1) {
+            app.view.tool = tool;
+            app.recenter_speed_idx = speed;
+            app.view.recenter_speed = RECENTER_SPEEDS[speed];
+            app.view.observer_mode = observer;
+            app.view.auto_recenter = rec;
+        }
+        fclose(file);
+    }
+    snprintf(before, sizeof before, "V1 %u %zu %d %d", app.view.tool,
+             app.recenter_speed_idx, app.view.observer_mode, app.view.auto_recenter);
     signal(SIGINT, stop_running);
     signal(SIGTERM, stop_running);
     if (!game_platform_init(&app.platform)) {
@@ -237,6 +286,10 @@ int main(void)
     game_run(&app.platform, tick, &app);
     if (app.view.online)
         imu_sensor_close(&app.sensor);
+    int n = snprintf(after, sizeof after, "V1 %u %zu %d %d", app.view.tool,
+                     app.recenter_speed_idx, app.view.observer_mode, app.view.auto_recenter);
+    if (n > 0 && (size_t)n < sizeof after && strcmp(after, before))
+        epass_replace_file(prefs, after, (size_t)n);
     game_platform_destroy(&app.platform);
     return 0;
 }

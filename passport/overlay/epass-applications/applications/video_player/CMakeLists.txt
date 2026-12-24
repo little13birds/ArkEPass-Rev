@@ -21,7 +21,7 @@ add_executable(${APPLICATION_NAME}
     src/ui/ui.c
 )
 
-set_target_properties(${APPLICATION_NAME} PROPERTIES OUTPUT_NAME "video_player-v10")
+set_target_properties(${APPLICATION_NAME} PROPERTIES OUTPUT_NAME "video_player-v13")
 
 target_include_directories(${APPLICATION_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -39,7 +39,7 @@ target_compile_options(${APPLICATION_NAME} PRIVATE
 target_link_libraries(${APPLICATION_NAME} PRIVATE
     hal_display
     hal_input
-    epass_nav epass_storage
+    epass_nav epass_storage epass_catalog
     lvgl
     epass_fonts
     faad_fixed
@@ -50,8 +50,8 @@ target_link_libraries(${APPLICATION_NAME} PRIVATE
 )
 
 install(TARGETS ${APPLICATION_NAME}
-    DESTINATION video_player-v10
+    DESTINATION video_player-v13
     COMPONENT applications)
 install(FILES appconfig.json icon.png
-    DESTINATION video_player-v10
+    DESTINATION video_player-v13
     COMPONENT applications)

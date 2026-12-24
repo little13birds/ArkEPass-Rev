@@ -5,6 +5,9 @@
 #include "epass_game.h"
 
 typedef struct {
+    unsigned tool; /* 0 cube, 1 bubble level, 2 inclinometer */
+    bool locked, relative;
+    vec3_t tilt;
     bool online;
     bool demo;
     bool show_data;

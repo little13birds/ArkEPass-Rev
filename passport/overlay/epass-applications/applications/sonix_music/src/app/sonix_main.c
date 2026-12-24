@@ -3,10 +3,13 @@
  * UI layout and bitmap icons derive from Sonix Player (GPL-3.0).
  * Audio stays on the ePass TinyALSA/TAC5242 path. */
 #include "sonix_app.h"
+#include "sonix_session.h"
 #include "epass_widgets.h"
 #include "epass_storage.h"
 #include <limits.h>
 #include "library_db.h"
+#include "sonix_paths.h"
+#include "epass_browse_tags.h"
 
 #include <lvgl/src/misc/cache/instance/lv_image_cache.h>
 
@@ -19,6 +22,7 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+#include <ctype.h>
 
 const char *resolve_font_path(void)
 {
@@ -26,13 +30,15 @@ const char *resolve_font_path(void)
     if (env && env[0] && access(env, R_OK) == 0)
         return env;
     static const char *const sd_fonts[] = {
-        "/sd/.sonix_music/font.otf",
-        "/sd/.sonix_music/font.ttf",
+        SONIX_DATA_DIR "/font.otf",
+        SONIX_DATA_DIR "/font.ttf",
     };
     for (size_t i = 0; i < sizeof(sd_fonts) / sizeof(sd_fonts[0]); ++i) {
         if (access(sd_fonts[i], R_OK) == 0)
             return sd_fonts[i];
     }
+    if (access(FONT_BODY_PATH, R_OK) == 0)
+        return FONT_BODY_PATH;
     static char bundled[PATH_MAX];
     if (epass_app_resource(bundled, sizeof bundled, "font.otf") && access(bundled, R_OK) == 0)
         return bundled;
@@ -41,6 +47,7 @@ const char *resolve_font_path(void)
 
 sonix_app_t *current_app;
 static volatile sig_atomic_t stopping;
+static sonix_session_t session = {.listener = -1, .client = -1};
 
 uint32_t now_ms(void)
 {
@@ -140,7 +147,7 @@ static void start_track_paths(sonix_app_t *app, char *const *paths, unsigned cou
     if (!paths || index >= count)
         return;
     if (!music_audio_play_queue(&app->audio, paths, count, index, seek_ms)) {
-        notify("无法启动音频输出");
+        notify(atomic_load(&app->audio.state) == MUSIC_AUDIO_BUSY ? "音频设备被占用" : "无法启动音频输出");
         return;
     }
     if (app->page != PAGE_PLAYER) {
@@ -150,7 +157,6 @@ static void start_track_paths(sonix_app_t *app, char *const *paths, unsigned cou
     app->quick_return_player = false;
     app->shown_track_seq = UINT_MAX;
     app->shown_state = -1;
-    app->counted_current = false;
     show_page(app, PAGE_PLAYER);
 }
 
@@ -365,11 +371,13 @@ void start_library_rescan(sonix_app_t *app, bool force, bool startup_initial)
     for (int i = 0; i < 4; ++i)
         app->scan_log_lines[i][0] = '\0';
     app->shown_scan_seq = UINT_MAX;
+    open_scan_modal(app, startup_initial);
+    lv_refr_now(app->platform.display);
     if (music_library_rescan_async(&app->library, root, force)) {
         app->shown_lib_ver = UINT_MAX;
-        open_scan_modal(app, startup_initial);
         update_settings(app);
     } else {
+        close_scan_modal(app);
         notify("无法启动曲库扫描");
     }
 }
@@ -483,23 +491,174 @@ static const char *search_scope_label(music_search_scope_t scope)
     return idx < MUSIC_SEARCH_SCOPES ? scopes[idx] : scopes[0];
 }
 
+static char *kbd_buf(sonix_app_t *app)
+{
+    return app->kbd_mode == KBD_MODE_SEARCH ? app->search_query : app->kbd_text;
+}
+
+static size_t kbd_buf_cap(const sonix_app_t *app)
+{
+    return app->kbd_mode == KBD_MODE_SEARCH ? sizeof(app->search_query) : sizeof(app->kbd_text);
+}
+
+static bool is_ascii_stem(const char *s, size_t len)
+{
+    if (!len)
+        return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return false;
+    }
+    return true;
+}
+
+static void restore_context_focus(sonix_app_t *app);
+
+static bool playlist_add_selection(sonix_app_t *app,const char *name,size_t track)
+{
+    music_index_list_t items={.indices=app->playlist_pick_items,.count=app->playlist_pick_items_count};
+    app->playlist_pick_items_count=0;
+    return items.count ? music_playlist_add_items(&app->library,name,&items) :
+                         music_playlist_add_track(&app->library,name,track);
+}
+
+static void open_name_keyboard(sonix_app_t *app, kbd_mode_t mode,
+                               const char *initial, const char *target_name)
+{
+    app->kbd_mode = mode;
+    app->kbd_text[0] = '\0';
+    app->kbd_target_name[0] = '\0';
+    if (target_name && target_name[0])
+        snprintf(app->kbd_target_name, sizeof(app->kbd_target_name), "%s", target_name);
+    if (initial && initial[0])
+        snprintf(app->kbd_text, sizeof(app->kbd_text), "%s", initial);
+    app->search_focus_idx = 0;
+    popup_close(app, false);
+    show_page(app, PAGE_SEARCH);
+    update_search_header(app);
+}
+
+static void commit_name_keyboard(sonix_app_t *app)
+{
+    kbd_mode_t mode = app->kbd_mode;
+    char raw[48];
+    snprintf(raw, sizeof(raw), "%s", app->kbd_text);
+    char target[128];
+    snprintf(target, sizeof(target), "%s", app->kbd_target_name);
+    char result_name[128] = {0};
+    char msg[160];
+
+    if (mode == KBD_MODE_SAVE_QUEUE) {
+        if (!raw[0] && !music_playlist_next_default_name(&app->library, raw, sizeof(raw))) {
+            notify("歌单名不能为空");
+            return;
+        }
+        if (!music_playlist_save_named(&app->library, &app->items, raw,
+                                       result_name, sizeof(result_name))) {
+            notify("保存失败（可能重名或无效）");
+            return;
+        }
+        snprintf(msg, sizeof(msg), "已保存 %.96s", result_name);
+        app->kbd_mode = KBD_MODE_SEARCH;
+        show_page(app, PAGE_LIST);
+        restore_context_focus(app);
+        notify(msg);
+    } else if (mode == KBD_MODE_RENAME_PLAYLIST) {
+        if (!raw[0]) {
+            notify("请输入新歌单名");
+            return;
+        }
+        if (!music_playlist_rename(&app->library, target, raw,
+                                   result_name, sizeof(result_name))) {
+            notify("重命名失败（可能重名或无效）");
+            return;
+        }
+        app->kbd_mode = KBD_MODE_SEARCH;
+        if (app->list_mode == LIST_GROUPS && app->group_kind == MUSIC_GROUP_PLAYLIST) {
+            rebuild_current_list(app);
+            size_t focus_pos = 0u;
+            for (size_t i = 0; i < app->groups.count; ++i) {
+                if (app->groups.entries[i].name &&
+                    strcmp(app->groups.entries[i].name, result_name) == 0) {
+                    focus_pos = i;
+                    break;
+                }
+            }
+            present_list_at(app, LIST_GROUPS, focus_pos);
+        } else {
+            show_page(app, PAGE_LIST);
+        }
+        snprintf(msg, sizeof(msg), "已重命名为 %.96s", result_name);
+        notify(msg);
+    } else if (mode == KBD_MODE_NEW_PLAYLIST) {
+        if (!raw[0]) {
+            notify("请输入歌单名");
+            return;
+        }
+        if (!music_playlist_create_empty(&app->library, raw,
+                                         result_name, sizeof(result_name))) {
+            notify("创建失败（可能重名或无效）");
+            return;
+        }
+        app->kbd_mode = KBD_MODE_SEARCH;
+        if (app->playlist_pick_track != SIZE_MAX) {
+            size_t trk = app->playlist_pick_track;
+            app->playlist_pick_track = SIZE_MAX;
+            bool added = playlist_add_selection(app,result_name,trk);
+            show_page(app, PAGE_LIST);
+            restore_context_focus(app);
+            snprintf(msg, sizeof(msg), added ? "已新建并加入 %.90s" : "已新建 %.96s", result_name);
+            notify(msg);
+        } else if (app->list_mode == LIST_GROUPS && app->group_kind == MUSIC_GROUP_PLAYLIST) {
+            rebuild_current_list(app);
+            size_t focus_pos = 0u;
+            for (size_t i = 0; i < app->groups.count; ++i) {
+                if (app->groups.entries[i].name &&
+                    strcmp(app->groups.entries[i].name, result_name) == 0) {
+                    focus_pos = i;
+                    break;
+                }
+            }
+            present_list_at(app, LIST_GROUPS, focus_pos);
+            snprintf(msg, sizeof(msg), "已新建 %.96s", result_name);
+            notify(msg);
+        } else {
+            show_page(app, PAGE_LIST);
+            snprintf(msg, sizeof(msg), "已新建 %.96s", result_name);
+            notify(msg);
+        }
+    }
+}
+
 void update_search_header(sonix_app_t *app)
 {
-    size_t len = strlen(app->search_query);
+    char *buf = kbd_buf(app);
+    size_t len = strlen(buf);
+    bool naming = (app->kbd_mode != KBD_MODE_SEARCH);
+    if (app->search_scope_lbl)
+        lv_label_set_text(app->search_scope_lbl, naming ? "存" : "...");
     if (len == 0) {
-        lv_label_set_text(app->search_query_lbl, "输入拼音 / 首字母 / 关键词");
+        const char *placeholder =
+            app->kbd_mode == KBD_MODE_SAVE_QUEUE      ? "输入新歌单名（保存）" :
+            app->kbd_mode == KBD_MODE_RENAME_PLAYLIST ? "输入新名称（重命名）" :
+            app->kbd_mode == KBD_MODE_NEW_PLAYLIST    ? "输入新建歌单名" :
+                                                        "输入拼音 / 首字母 / 关键词";
+        lv_label_set_text(app->search_query_lbl, placeholder);
         lv_obj_set_style_text_color(app->search_query_lbl, lv_color_hex(0x7c8899), 0);
         lv_obj_set_style_image_recolor(app->search_input_icon, lv_color_hex(0x7c8ea6), 0);
         lv_obj_set_style_border_color(app->search_input_box, lv_color_hex(0x465870), 0);
     } else {
         lv_label_set_text_fmt(app->search_query_lbl, "%s%s|",
                               len > 24u ? "…" : "",
-                              app->search_query + (len > 24u ? len - 24u : 0u));
+                              buf + (len > 24u ? len - 24u : 0u));
         lv_obj_set_style_text_color(app->search_query_lbl, lv_color_hex(0xffffff), 0);
         lv_obj_set_style_image_recolor(app->search_input_icon, lv_color_hex(0x9bc8ff), 0);
         lv_obj_set_style_border_color(app->search_input_box, lv_color_hex(0x5e89bb), 0);
     }
-    set_list_focus(app, app->list_focus_row);
+    if (!naming)
+        set_list_focus(app, app->list_focus_row);
 }
 
 static void apply_live_search(sonix_app_t *app)
@@ -517,6 +676,7 @@ static void open_search_cb(lv_event_t *event)
 {
     (void)event;
     sonix_app_t *app = current_app;
+    app->kbd_mode = KBD_MODE_SEARCH;
     app->search_focus_idx = 0;
     show_page(app, PAGE_SEARCH);
     apply_live_search(app);
@@ -526,11 +686,16 @@ static void search_key_cb(lv_event_t *event)
 {
     sonix_app_t *app = current_app;
     int ch = (int)(intptr_t)lv_event_get_user_data(event);
-    size_t len = strlen(app->search_query);
-    if (ch > 0 && len + 1 < sizeof(app->search_query)) {
-        app->search_query[len] = (char)ch;
-        app->search_query[len + 1] = '\0';
-        apply_live_search(app);
+    char *buf = kbd_buf(app);
+    size_t cap = kbd_buf_cap(app);
+    size_t len = strlen(buf);
+    if (ch > 0 && len + 1 < cap) {
+        buf[len] = (char)ch;
+        buf[len + 1] = '\0';
+        if (app->kbd_mode == KBD_MODE_SEARCH)
+            apply_live_search(app);
+        else
+            update_search_header(app);
     }
 }
 
@@ -538,10 +703,14 @@ static void search_bksp_cb(lv_event_t *event)
 {
     (void)event;
     sonix_app_t *app = current_app;
-    size_t len = strlen(app->search_query);
+    char *buf = kbd_buf(app);
+    size_t len = strlen(buf);
     if (len > 0) {
-        app->search_query[len - 1] = '\0';
-        apply_live_search(app);
+        buf[len - 1] = '\0';
+        if (app->kbd_mode == KBD_MODE_SEARCH)
+            apply_live_search(app);
+        else
+            update_search_header(app);
     }
 }
 
@@ -549,23 +718,40 @@ static void search_clear_cb(lv_event_t *event)
 {
     (void)event;
     sonix_app_t *app = current_app;
-    if (app->search_query[0] != '\0') {
-        app->search_query[0] = '\0';
-        apply_live_search(app);
+    char *buf = kbd_buf(app);
+    if (buf[0] != '\0') {
+        buf[0] = '\0';
+        if (app->kbd_mode == KBD_MODE_SEARCH)
+            apply_live_search(app);
+        else
+            update_search_header(app);
     }
 }
 
 static void search_scope_cb(lv_event_t *event)
 {
     (void)event;
+    sonix_app_t *app = current_app;
+    if (app->kbd_mode != KBD_MODE_SEARCH) {
+        commit_name_keyboard(app);
+        return;
+    }
     /* The ellipsis opens the shared search actions menu. */
-    open_search_menu(current_app);
+    open_search_menu(app);
 }
 
 static void search_close_cb(lv_event_t *event)
 {
     (void)event;
-    show_page(current_app, PAGE_LIST);
+    sonix_app_t *app = current_app;
+    if (app->kbd_mode != KBD_MODE_SEARCH) {
+        app->kbd_mode = KBD_MODE_SEARCH;
+        app->playlist_pick_track = SIZE_MAX;
+        show_page(app, PAGE_LIST);
+        restore_context_focus(app);
+        return;
+    }
+    show_page(app, PAGE_LIST);
 }
 
 static void search_focus_color_cb(lv_event_t *event)
@@ -729,13 +915,18 @@ static void row_cb(lv_event_t *event)
                     }
                 }
             } else {
+                if (entry->whole_cue) {
+                    size_t track=entry->track_index;
+                    music_index_list_t one={.indices=&track,.count=1};
+                    start_from_indices(app,&one,0,0);return;
+                }
                 music_index_list_t folder_list = {0};
                 size_t *arr = calloc(app->browser.count, sizeof(*arr));
                 size_t cnt = 0;
                 size_t start_pos = 0;
                 if (arr) {
                     for (size_t i = 0; i < app->browser.count; ++i) {
-                        if (!app->browser.entries[i].is_dir &&
+                        if (!app->browser.entries[i].is_dir && !app->browser.entries[i].whole_cue &&
                             app->browser.entries[i].track_index != SIZE_MAX) {
                             if (i == index)
                                 start_pos = cnt;
@@ -1135,10 +1326,79 @@ void set_lyrics_overlay(sonix_app_t *app, bool show, bool animate)
     }
 }
 
+static void update_ab_menu(sonix_app_t *app, size_t focus);
+static void open_recording_menu(sonix_app_t *app);
+static void open_recording_marker_editor(sonix_app_t *app,size_t focus);
+static void load_recording_markers(sonix_app_t *app,const char *path);
+static unsigned player_span_ms(const sonix_app_t *app)
+{
+    unsigned start=atomic_load(&app->audio.segment_start_ms);
+    unsigned end=atomic_load(&app->audio.segment_end_ms);
+    return end>start ? end-start : atomic_load(&app->audio.duration)*1000u;
+}
+
+static unsigned cue_view_offset(const sonix_app_t *app)
+{
+    return app->cue_virtual && app->cue_full_view ?
+           atomic_load(&app->audio.segment_start_ms) : 0;
+}
+
+static unsigned cue_view_duration(const sonix_app_t *app,unsigned local)
+{
+    unsigned full=atomic_load(&app->audio.source_duration_ms);
+    return app->cue_virtual && app->cue_full_view && full ? full : local;
+}
+
+static void update_timeline(sonix_app_t *app)
+{
+    unsigned a = atomic_load(&app->audio.ab_start_plus_one);
+    unsigned b = atomic_load(&app->audio.ab_end_ms);
+    unsigned duration = app->ab_edit ? app->ab_duration : app->seek_editing ? app->seek_duration_ms : player_span_ms(app);
+    int selected=-1;
+    if (app->popup_kind==MENU_CUE_MARKS && app->nav.group) {
+        lv_obj_t *focus=lv_group_get_focused(app->nav.group);
+        for (unsigned i=0;i<6;i++) if (focus==app->popup_btns[i]) {
+            unsigned index=app->cue_menu_page*6+i;
+            if (app->cue && index<app->cue->count) selected=(int)index;
+            break;
+        }
+    }
+    if (app->recording_session && app->popup_kind==MENU_RECORD_MARK_EDIT)
+        selected=(int)app->recording_mark_selected;
+    unsigned offset=cue_view_offset(app);
+    duration=cue_view_duration(app,duration);
+    epass_timeline_marks(&app->timeline,app->cue_marks,app->cue_mark_numbers,
+                         app->cue && app->cue_full_view ? app->cue->count : 0,selected);
+    epass_timeline_update(&app->timeline,duration,app->seek_preview_ms+offset,
+                          app->seek_editing || app->ab_edit || app->recording_cursor_visible,
+                          app->seek_editing && (now_ms()/450u)%2u,
+                          app->ab_edit ? app->ab_range : a && b,
+                          (app->ab_edit ? app->ab_a : a ? a-1 : 0)+offset,
+                          (app->ab_edit ? app->ab_b : b)+offset);
+}
+
 static void exit_seek_editing(sonix_app_t *app, bool commit)
 {
     if (!app->seek_editing)
         return;
+    if (app->recording_cursor_edit) {
+        app->recording_cursor_ms=commit ? app->seek_preview_ms : app->recording_cursor_before;
+        app->seek_preview_ms=app->recording_cursor_ms;
+        app->recording_cursor_edit=app->seek_editing=app->seek_dirty=false;
+        epass_adjust_cancel(&app->seek_adjust);
+        open_recording_marker_editor(app,0);
+        update_timeline(app);
+        return;
+    }
+    if (app->ab_edit) {
+        if (!commit) app->seek_preview_ms = app->ab_cursor_before;
+        app->ab_cursor = app->seek_preview_ms;
+        app->seek_editing = app->seek_dirty = false;
+        epass_adjust_cancel(&app->seek_adjust);
+        update_ab_menu(app,0);
+        update_timeline(app);
+        return;
+    }
     bool sought = commit && app->seek_dirty;
     if (sought)
         music_audio_seek(&app->audio, app->seek_preview_ms);
@@ -1150,6 +1410,7 @@ static void exit_seek_editing(sonix_app_t *app, bool commit)
     app->shown_state = -1;
     app->shown_elapsed = UINT_MAX;
     app->shown_elapsed_ms = UINT_MAX;
+    update_timeline(app);
     if (sought) {
         app->state_cfg.last_ms = app->seek_preview_ms;
         state_commit(app, SONIX_PERSIST_CFG);
@@ -1174,24 +1435,17 @@ static unsigned seek_step_ms(unsigned dur_sec, uint32_t held_ms)
 
 static void apply_seek_step(sonix_app_t *app, int dir, uint32_t held_ms)
 {
-    unsigned dur_sec = atomic_load(&app->audio.duration);
-    uint64_t dur_ms = (uint64_t)dur_sec * 1000u;
-    unsigned step = seek_step_ms(dur_sec, held_ms);
-    int64_t next = (int64_t)app->seek_preview_ms + (int64_t)dir * (int64_t)step;
-    if (next < 0)
-        next = 0;
-    if ((uint64_t)next > dur_ms)
-        next = (int64_t)dur_ms;
-    app->seek_preview_ms = (unsigned)next;
+    unsigned dur_sec = app->seek_duration_ms/1000u;
+    unsigned dur_ms = app->ab_edit ? app->ab_duration : app->seek_duration_ms;
+    static const epass_ramp_tier_t precise[] = {{0,100},{400,500},{1400,2000},{2600,5000}};
+    unsigned step = (app->ab_edit || app->recording_cursor_edit) ? epass_ramp_step(precise,4,held_ms) : seek_step_ms(dur_sec,held_ms);
+    app->seek_preview_ms = epass_timeline_move(app->seek_preview_ms,dur_ms,dir,step);
     app->seek_dirty = true;
-    char text[16];
-    mmss(app->seek_preview_ms / 1000u, text);
-    lv_label_set_text(app->player_time, text);
-    unsigned val = dur_ms ? (unsigned)((uint64_t)app->seek_preview_ms * 1000u / dur_ms) : 0;
-    lv_bar_set_value(app->player_progress, (int32_t)val, LV_ANIM_OFF);
-    lv_label_set_text_fmt(app->player_status, "%s %c%us",
-                          dir > 0 ? "快进" : "快退", dir > 0 ? '+' : '-', step / 1000u);
-    refresh_lyrics_view(app, app->seek_preview_ms, dur_sec);
+    update_timeline(app);
+    unsigned shown=app->seek_preview_ms+cue_view_offset(app);
+    lv_label_set_text_fmt(app->player_status,"游标 %02u:%02u.%u",
+                         shown/60000,shown/1000%60,shown/100%10);
+
 }
 
 static void progress_cb(lv_event_t *event)
@@ -1210,8 +1464,8 @@ static void progress_cb(lv_event_t *event)
     epass_adjust_cancel(&app->seek_adjust);
     app->seek_dirty = false;
     app->seek_preview_ms = atomic_load(&app->audio.elapsed_ms);
-    lv_obj_set_style_bg_color(app->player_progress, lv_color_hex(0xf5c211), LV_PART_INDICATOR);
-    lv_obj_set_style_outline_color(app->player_progress, lv_color_hex(0xf5c211), LV_STATE_FOCUSED);
+    app->seek_duration_ms = player_span_ms(app);
+    update_timeline(app);
     lv_label_set_text(app->player_status, "进度调整");
 }
 
@@ -1365,6 +1619,7 @@ bool open_current_group(sonix_app_t *app, music_group_kind_t kind)
 
 static void open_player_menu(sonix_app_t *app, bool quick)
 {
+    if (app->recording_session) {open_recording_menu(app);return;}
     if (app->popup_kind == MENU_MORE) {
         close_more_overlay(app);
         return;
@@ -1384,27 +1639,309 @@ static void open_more_cb(lv_event_t *event)
 
 void open_play_tools(sonix_app_t *app)
 {
-    unsigned a = atomic_load(&app->audio.ab_start_plus_one);
-    unsigned b = atomic_load(&app->audio.ab_end_ms);
     lv_label_set_text(app->popup_title, "播放工具");
-    if (b && a) {
-        lv_label_set_text_fmt(app->popup_labels[0], "关闭循环  %02u:%02u - %02u:%02u",
-                              (a-1)/60000, (a-1)/1000%60, b/60000, b/1000%60);
-    } else if (a) {
-        lv_label_set_text_fmt(app->popup_labels[0], "标记终点 B    A %02u:%02u",
-                              (a-1)/60000, (a-1)/1000%60);
-    } else {
-        lv_label_set_text(app->popup_labels[0], "AB 循环 · 标记起点 A");
-    }
+    lv_label_set_text(app->popup_labels[0], "AB 区间编辑");
     lv_label_set_text(app->popup_labels[1], "清除标记");
     lv_label_set_text(app->popup_labels[2], "定位当前歌曲");
     lv_label_set_text(app->popup_labels[3], "系统信息");
-    popup_open(app, MENU_PLAY_TOOLS, 4, 0);
+    if (app->cue) {
+        lv_label_set_text(app->popup_labels[4],"跳转到分轨");
+        if (app->cue_virtual)
+            lv_label_set_text(app->popup_labels[5],app->cue_full_view ? "单曲视图" : "全轨视图");
+    }
+    popup_open(app,MENU_PLAY_TOOLS,app->cue ? (app->cue_virtual ? 6 : 5) : 4,0);
+}
+
+static bool ab_same_track(sonix_app_t *app)
+{
+    return app->audio.active && atomic_load(&app->audio.current_track)==app->ab_track &&
+           atomic_load(&app->audio.queue_version)==app->ab_queue;
+}
+
+static void update_ab_menu(sonix_app_t *app, size_t focus)
+{
+    unsigned offset=cue_view_offset(app);
+    unsigned cursor=app->ab_cursor+offset;
+    unsigned a=app->ab_a+offset,b=app->ab_b+offset;
+    lv_label_set_text_fmt(app->popup_title,"AB 区间 · %02u:%02u.%u",
+                          cursor/60000,cursor/1000%60,cursor/100%10);
+    lv_label_set_text(app->popup_labels[0],"移动游标");
+    lv_label_set_text_fmt(app->popup_labels[1],"设置 A   %02u:%02u.%u",
+                          a/60000,a/1000%60,a/100%10);
+    lv_label_set_text_fmt(app->popup_labels[2],"设置 B   %02u:%02u.%u",
+                          b/60000,b/1000%60,b/100%10);
+    lv_label_set_text(app->popup_labels[3],atomic_load(&app->audio.pause) ?
+                      "从游标试听" : "暂停试听");
+    lv_label_set_text(app->popup_labels[4],"游标移至播放位置");
+    lv_label_set_text(app->popup_labels[5],"清除 AB 区间");
+    lv_label_set_text(app->popup_labels[6],"应用并返回");
+    popup_open(app,MENU_AB_EDIT,7,focus);
+}
+
+static void finish_ab_edit(sonix_app_t *app,bool apply)
+{
+    bool same = ab_same_track(app);
+    if (same && apply && app->ab_range) {
+        if (!music_audio_set_ab(&app->audio,app->ab_a,app->ab_b,app->ab_a,true)) {
+            notify("无法应用 AB 区间");
+            return;
+        }
+    } else if (same) {
+        music_audio_clear_ab(&app->audio);
+        if (!apply && app->ab_saved_a && app->ab_saved_b)
+            music_audio_set_ab(&app->audio,app->ab_saved_a-1,app->ab_saved_b,
+                               app->ab_original,app->ab_auditioned);
+        else if (app->ab_auditioned)
+            music_audio_seek(&app->audio,app->ab_original);
+        if (!apply && app->ab_saved_a && !app->ab_saved_b)
+            atomic_store(&app->audio.ab_start_plus_one,app->ab_saved_a);
+    }
+    if (same) atomic_store(&app->audio.pause,app->ab_was_paused);
+    app->seek_editing=app->seek_dirty=app->ab_edit=false;
+    epass_adjust_cancel(&app->seek_adjust);
+    popup_close(app,true);
+    update_timeline(app);
+}
+
+static void open_ab_edit(sonix_app_t *app)
+{
+    unsigned dur=player_span_ms(app);
+    if (!app->audio.active || dur<1000) {notify("请先播放一首歌");return;}
+    app->ab_track=atomic_load(&app->audio.current_track);
+    app->ab_queue=atomic_load(&app->audio.queue_version);
+    app->ab_was_paused=atomic_load(&app->audio.pause);
+    app->ab_original=atomic_load(&app->audio.elapsed_ms);
+    app->ab_auditioned=false;
+    app->ab_duration=dur;
+    app->ab_cursor=app->seek_preview_ms=app->ab_original;
+    unsigned a=atomic_load(&app->audio.ab_start_plus_one), b=atomic_load(&app->audio.ab_end_ms);
+    app->ab_saved_a=a; app->ab_saved_b=b;
+    app->ab_a=a ? a-1 : 0;
+    app->ab_b=b ? b : dur;
+    app->ab_range=true;
+    app->ab_edit=true;
+    atomic_store(&app->audio.pause,true);
+    music_audio_clear_ab(&app->audio);
+    update_ab_menu(app,0);
+    update_timeline(app);
+}
+
+static void ab_menu_action(sonix_app_t *app,size_t idx)
+{
+    if (!ab_same_track(app)) {finish_ab_edit(app,false);return;}
+    if (idx==0) {
+        app->ab_cursor_before=app->ab_cursor;
+        app->seek_preview_ms=app->ab_cursor;
+        app->seek_editing=true;
+        epass_adjust_cancel(&app->seek_adjust);
+        lv_label_set_text(app->popup_title,"移动游标 · 3 确认 / 4 取消");
+    } else if (idx==1 || idx==2) {
+        unsigned a=idx==1 ? app->ab_cursor : app->ab_a;
+        unsigned b=idx==2 ? app->ab_cursor : app->ab_b;
+        if (b<=a || b-a<1000) {notify("区间至少 1 秒");return;}
+        app->ab_a=a;app->ab_b=b;app->ab_range=true;
+    } else if (idx==3) {
+        bool pause=atomic_load(&app->audio.pause);
+        if (pause) {
+            if (!music_audio_seek(&app->audio,app->ab_cursor)) {notify("无法试听");return;}
+            app->ab_auditioned=true;
+        }
+        atomic_store(&app->audio.pause,!pause);
+    } else if (idx==4) {
+        app->ab_cursor=app->seek_preview_ms=atomic_load(&app->audio.elapsed_ms);
+    } else if (idx==5) {
+        app->ab_range=false;app->ab_a=0;app->ab_b=app->ab_duration;
+    } else if (idx==6) {finish_ab_edit(app,true);return;}
+    if (!app->seek_editing) update_ab_menu(app,idx);
+    update_timeline(app);
+}
+
+static void open_cue_menu(sonix_app_t *app,unsigned page,unsigned focus)
+{
+    if (!app->cue) return;
+    unsigned start=page*6;
+    if (start>=app->cue->count) return;
+    app->cue_menu_page=page;
+    unsigned count=(unsigned)app->cue->count-start;
+    if (count>6) count=6;
+    lv_label_set_text_fmt(app->popup_title,"%s  %u / %u",app->recording_session ?
+                          (app->recording_pick_edit ? "选择要编辑的标记" : "跳转到标记") : "跳转到分轨",page+1,
+                          ((unsigned)app->cue->count+5)/6);
+    for (unsigned i=0;i<count;i++) {
+        const epass_cue_track_t *entry=&app->cue->tracks[start+i];
+        unsigned ms=app->cue_marks[start+i];
+        lv_label_set_text_fmt(app->popup_labels[i],"%02u  %02u:%02u  %s",entry->number,
+                              ms/60000,ms/1000%60,entry->title);
+    }
+    if (page) lv_label_set_text(app->popup_labels[count++],"上一页");
+    if (start+6<app->cue->count) lv_label_set_text(app->popup_labels[count++],"下一页");
+    popup_open(app,MENU_CUE_MARKS,count,focus);
+}
+
+static bool cue_jump(sonix_app_t *app,unsigned index,bool add)
+{
+    if (!app->cue || index>=app->cue->count) return false;
+    unsigned ms=app->cue_marks[index];
+    if (!app->cue_virtual) {
+        unsigned end=atomic_load(&app->audio.source_duration_ms);
+        return (!end || ms<end) && music_audio_seek(&app->audio,ms);
+    }
+    unsigned start=atomic_load(&app->audio.segment_start_ms);
+    unsigned end=atomic_load(&app->audio.segment_end_ms);
+    if (ms>=start && ms<end) return music_audio_seek(&app->audio,ms-start);
+    char id[1024];
+    int n=snprintf(id,sizeof id,"%s/%02u",app->cue_document,app->cue->tracks[index].number);
+    if (n<=0 || (size_t)n>=sizeof id) return false;
+    if (music_audio_select_path(&app->audio,id)) return true;
+    if (!add || !music_audio_enqueue(&app->audio,id,false)) {
+        notify("分轨不在队列中");return false;
+    }
+    state_commit(app,SONIX_PERSIST_QUEUE);
+    notify("已将分轨加入队列");
+    return music_audio_select_path(&app->audio,id);
+}
+
+static void cue_menu_action(sonix_app_t *app,size_t idx)
+{
+    if (!app->cue) {popup_close(app,true);return;}
+    unsigned start=app->cue_menu_page*6;
+    unsigned n=(unsigned)app->cue->count-start;
+    if (n>6) n=6;
+    if (idx<n) {
+        if (app->recording_session && app->recording_pick_edit) {
+            app->recording_mark_selected=start+(unsigned)idx;
+            app->recording_cursor_ms=app->seek_preview_ms=atomic_load(&app->audio.elapsed_ms);
+            app->recording_cursor_visible=true;
+            open_recording_marker_editor(app,0);
+        } else if (cue_jump(app,start+(unsigned)idx,true)) popup_close(app,true);
+    } else if (app->cue_menu_page && idx==n) open_cue_menu(app,app->cue_menu_page-1,0);
+    else open_cue_menu(app,app->cue_menu_page+1,0);
+}
+
+static void open_recording_menu(sonix_app_t *app)
+{
+    if (app->popup_kind==MENU_RECORDING_TOOLS) {popup_close(app,true);return;}
+    if (app->page!=PAGE_PLAYER) show_page(app,PAGE_PLAYER);
+    app->recording_pick_edit=false;
+    app->recording_cursor_visible=false;
+    lv_label_set_text(app->popup_title,"录音播放");
+    lv_label_set_text(app->popup_labels[0],"跳转到标记");
+    lv_label_set_text(app->popup_labels[1],"编辑标记");
+    lv_label_set_text(app->popup_labels[2],"AB 区间编辑");
+    lv_label_set_text(app->popup_labels[3],"录音队列");
+    lv_label_set_text(app->popup_labels[4],"返回录音列表");
+    popup_open(app,MENU_RECORDING_TOOLS,5,0);
+}
+
+static void open_recording_marker_editor(sonix_app_t *app,size_t focus)
+{
+    unsigned ms=app->recording_cursor_ms;
+    lv_label_set_text_fmt(app->popup_title,"标记编辑  %02u:%02u.%u",
+                          ms/60000,ms/1000%60,ms/100%10);
+    lv_label_set_text(app->popup_labels[0],"移动游标");
+    lv_label_set_text(app->popup_labels[1],"游标移至播放位置");
+    lv_label_set_text(app->popup_labels[2],"在游标添加标记");
+    lv_label_set_text(app->popup_labels[3],app->recording_mark_selected ? "将选中标记移至游标" : "选择标记后移动");
+    lv_label_set_text(app->popup_labels[4],app->recording_mark_selected ? "删除选中标记" : "选择标记后删除");
+    lv_label_set_text(app->popup_labels[5],"返回");
+    popup_open(app,MENU_RECORD_MARK_EDIT,6,focus);
+}
+
+static bool recording_write_edit(sonix_app_t *app,unsigned action)
+{
+    if (!app->cue || !app->cue->count) return false;
+    unsigned marks[98],n=(unsigned)app->cue->count-1;
+    if (n>98) return false;
+    memcpy(marks,app->cue_marks+1,n*sizeof marks[0]);
+    unsigned sel=app->recording_mark_selected;
+    if (action==3 || action==4) {
+        if (!sel || sel>n) return false;
+        memmove(marks+sel-1,marks+sel,(n-sel)*sizeof marks[0]);--n;
+    }
+    if (action==2 || action==3) {
+        unsigned ms=app->recording_cursor_ms;
+        if (!ms || ms>=player_span_ms(app) || n>=98) return false;
+        unsigned i=0;
+        while (i<n && marks[i]<ms) ++i;
+        if (i<n && marks[i]==ms) return false;
+        memmove(marks+i+1,marks+i,(n-i)*sizeof marks[0]);marks[i]=ms;++n;
+        sel=i+1;
+    }
+    char path[1024];
+    if (!music_audio_current_path(&app->audio,path,sizeof path) ||
+        !epass_cue_recording_save(path,marks,n)) return false;
+    load_recording_markers(app,path);
+    app->recording_mark_selected=sel<app->cue->count ? sel : 0;
+    return true;
+}
+
+static void recording_marker_action(sonix_app_t *app,size_t idx)
+{
+    if (idx==0) {
+        app->recording_cursor_before=app->recording_cursor_ms;
+        app->seek_duration_ms=player_span_ms(app);
+        app->seek_preview_ms=app->recording_cursor_ms;
+        app->seek_editing=app->recording_cursor_edit=true;
+        epass_adjust_cancel(&app->seek_adjust);
+        lv_label_set_text(app->popup_title,"移动游标 · 3 确认 / 4 取消");
+    } else if (idx==1) {
+        app->recording_cursor_ms=app->seek_preview_ms=atomic_load(&app->audio.elapsed_ms);
+        open_recording_marker_editor(app,idx);
+    } else if (idx>=2 && idx<=4) {
+        notify(recording_write_edit(app,(unsigned)idx) ? "标记已保存" : "标记未修改");
+        open_recording_marker_editor(app,idx);
+    } else {
+        app->recording_cursor_visible=false;
+        app->recording_pick_edit=false;
+        open_recording_menu(app);
+    }
+    update_timeline(app);
+}
+
+static void recording_tools_action(sonix_app_t *app,size_t idx)
+{
+    if (idx==0 || idx==1) {
+        app->recording_pick_edit=idx==1;
+        if (!app->cue) {notify("正在读取标记");return;}
+        unsigned selected=app->cue_chapter<app->cue->count ? app->cue_chapter : 0;
+        open_cue_menu(app,selected/6,selected%6);
+    } else if (idx==2) {
+        popup_close(app,false);open_ab_edit(app);
+    } else if (idx==3) {
+        popup_close(app,false);
+        nav_stack_clear(app);app->quick_return_player=true;open_active_queue(app);
+    } else app->exit_requested=true;
+}
+
+static void cue_skip(sonix_app_t *app,int direction)
+{
+    if (!app->cue) return;
+    unsigned ms=atomic_load(&app->audio.elapsed_ms)+cue_view_offset(app);
+    if (direction>0) {
+        for (size_t i=0;i<app->cue->count;i++)
+            if (app->cue_marks[i]>ms+100) {cue_jump(app,(unsigned)i,false);return;}
+    } else {
+        for (size_t i=app->cue->count;i>0;i--)
+            if (app->cue_marks[i-1]+100<ms) {cue_jump(app,(unsigned)i-1,false);return;}
+    }
 }
 
 static void play_tools_action(sonix_app_t *app, size_t idx)
 {
     popup_close(app, false);
+    if (idx==5 && app->cue_virtual) {
+        app->cue_full_view=!app->cue_full_view;
+        app->shown_elapsed=app->shown_duration=app->shown_elapsed_ms=UINT_MAX;
+        app->cue_chapter=UINT_MAX;
+        update_timeline(app);
+        show_page(app,PAGE_PLAYER);
+        return;
+    }
+    if (idx == 4 && app->cue) {
+        unsigned chapter=app->cue_chapter<app->cue->count ? app->cue_chapter : 0;
+        open_cue_menu(app,chapter/6,chapter%6);
+        return;
+    }
     if (idx == 3) {
         open_sysinfo_page(app);
         return;
@@ -1436,13 +1973,7 @@ static void play_tools_action(sonix_app_t *app, size_t idx)
         notify("已清除 AB 标记");
         return;
     }
-    switch (music_audio_mark_ab(&app->audio)) {
-    case AB_MARKED: notify("已标记 A，再次选择以标记 B"); break;
-    case AB_LOOPING: notify("已开始 AB 循环"); break;
-    case AB_CANCELLED: notify("已关闭 AB 循环"); break;
-    case AB_SHORT: notify("B 应比 A 至少晚 1 秒"); break;
-    default: notify("请先播放一首歌"); break;
-    }
+    open_ab_edit(app);
 }
 
 static void more_item_action(sonix_app_t *app, size_t idx)
@@ -1579,9 +2110,24 @@ static bool is_context_node_row(const sonix_app_t *app, size_t pos)
     return false;
 }
 
+static ssize_t context_cue_whole(sonix_app_t *app,size_t pos)
+{
+    if (app->list_mode!=LIST_BROWSER || !app->browser_dir || pos>=app->browser.count ||
+        !app->browser.entries[pos].is_dir) return -1;
+    char dir[1024];
+    int n=snprintf(dir,sizeof dir,"%s/%s",app->browser_dir,app->browser.entries[pos].name);
+    return n>0 && (size_t)n<sizeof dir ? music_cue_whole_index(&app->library,dir) : -1;
+}
+
 static bool collect_context_node_tracks(sonix_app_t *app, size_t pos, music_index_list_t *out)
 {
     memset(out, 0, sizeof(*out));
+    ssize_t whole=context_cue_whole(app,pos);
+    if (whole>=0) {
+        out->indices=malloc(sizeof *out->indices);
+        if (!out->indices) return false;
+        out->indices[0]=(size_t)whole;out->count=1;return true;
+    }
     if (app->list_mode == LIST_BROWSER) {
         if (pos >= app->browser.count || !app->browser.entries[pos].is_dir || !app->browser_dir)
             return false;
@@ -1604,11 +2150,99 @@ static bool collect_context_node_tracks(sonix_app_t *app, size_t pos, music_inde
     return false;
 }
 
+static void open_delete_playlist_confirm(sonix_app_t *app, const char *name);
+
+static void open_playlist_picker(sonix_app_t *app, size_t track_index)
+{
+    if (track_index >= app->library.count) {
+        notify("请先选中一首歌曲");
+        return;
+    }
+    music_group_list_t lists = {0};
+    (void)music_groups_build(&app->library, MUSIC_GROUP_PLAYLIST, &lists);
+    size_t max_show = POPUP_MAX_ITEMS - 2u; /* Reserve 新建歌单 + 取消 */
+    size_t show = lists.count < max_show ? lists.count : max_show;
+    app->playlist_pick_track = track_index;
+    app->playlist_pick_items_count=0;
+    app->playlist_pick_count = show;
+    for (size_t i = 0; i < show; ++i) {
+        snprintf(app->playlist_pick_names[i], sizeof(app->playlist_pick_names[i]),
+                 "%s", lists.entries[i].name ? lists.entries[i].name : "");
+        lv_label_set_text(app->popup_labels[i], app->playlist_pick_names[i]);
+    }
+    music_groups_close(&lists);
+    lv_label_set_text(app->popup_labels[show], "新建歌单并加入");
+    lv_label_set_text(app->popup_labels[show + 1u], "取消");
+    lv_label_set_text(app->popup_title, "加入歌单");
+    popup_open(app, MENU_PLAYLIST_PICK, show + 2u, 0u);
+}
+
+static void playlist_pick_action(sonix_app_t *app, size_t idx)
+{
+    size_t show = app->playlist_pick_count;
+    size_t trk = app->playlist_pick_track;
+    if (idx < show) {
+        char pname[128];
+        snprintf(pname, sizeof(pname), "%s", app->playlist_pick_names[idx]);
+        app->playlist_pick_track = SIZE_MAX;
+        bool ok = playlist_add_selection(app,pname,trk);
+        char msg[160];
+        snprintf(msg, sizeof(msg), ok ? "已加入 %.96s" : "加入歌单失败", pname);
+        show_page(app, PAGE_LIST);
+        restore_context_focus(app);
+        notify(msg);
+    } else if (idx == show) {
+        char def_name[48] = "";
+        (void)music_playlist_next_default_name(&app->library, def_name, sizeof(def_name));
+        open_name_keyboard(app, KBD_MODE_NEW_PLAYLIST, def_name, NULL);
+    } else {
+        app->playlist_pick_track = SIZE_MAX;
+        show_page(app, PAGE_LIST);
+        restore_context_focus(app);
+    }
+}
+
+static int ctx_cover_px(size_t btn_count)
+{
+    if (btn_count >= 8u)
+        return 144;
+    if (btn_count >= 7u)
+        return 164;
+    return 216;
+}
+
 static void context_item_action(sonix_app_t *app, size_t idx)
 {
     if (!app->user_enter_dispatch)
         return;
+    bool playlist_node = app->context_is_node && app->list_mode == LIST_GROUPS &&
+                         app->group_kind == MUSIC_GROUP_PLAYLIST;
     if (app->context_is_node) {
+        ssize_t whole=context_cue_whole(app,app->context_node_pos);
+        if (whole>=0 && idx==4) {open_playlist_picker(app,(size_t)whole);return;}
+        if (whole>=0 && idx==6) {
+            char dir[1024];
+            int n=snprintf(dir,sizeof dir,"%s/%s",app->browser_dir,
+                           app->browser.entries[app->context_node_pos].name);
+            music_index_list_t list={0};
+            if (n>0 && (size_t)n<sizeof dir && music_filter_folder(&app->library,dir,&list) &&
+                list.count && list.count<=EPASS_CUE_MAX) {
+                open_playlist_picker(app,list.indices[0]);
+                memcpy(app->playlist_pick_items,list.indices,list.count*sizeof list.indices[0]);
+                app->playlist_pick_items_count=list.count;
+            } else notify("没有可用分轨");
+            music_index_list_close(&list);
+            return;
+        }
+        if (whole>=0 && idx==5) {
+            char path[1024];
+            if (music_library_copy_track(&app->library,(size_t)whole,path,sizeof path,NULL)) {
+                sonix_state_toggle_fav(&app->state_cfg,path);
+                state_commit(app,SONIX_PERSIST_FAVS);
+                notify("已更新整轨收藏");
+            }
+            popup_close(app,true);return;
+        }
         if (idx == 0u || idx == 1u) {
             music_index_list_t list = {0};
             if (collect_context_node_tracks(app, app->context_node_pos, &list)) {
@@ -1657,12 +2291,34 @@ static void context_item_action(sonix_app_t *app, size_t idx)
             restore_context_focus(app);
             if (app->context_focus_row < LIST_ROWS)
                 lv_obj_send_event(app->list_rows[app->context_focus_row], LV_EVENT_CLICKED, NULL);
+        } else if (playlist_node && idx == 4u && app->context_node_pos < app->groups.count) {
+            const char *cur_name = app->groups.entries[app->context_node_pos].name;
+            char stem[48] = "";
+            if (cur_name) {
+                const char *dot = strrchr(cur_name, '.');
+                size_t slen = dot ? (size_t)(dot - cur_name) : strlen(cur_name);
+                if (slen < sizeof(stem) && is_ascii_stem(cur_name, slen))
+                    snprintf(stem, sizeof(stem), "%.*s", (int)slen, cur_name);
+            }
+            open_name_keyboard(app, KBD_MODE_RENAME_PLAYLIST, stem, cur_name);
+        } else if (playlist_node && idx == 5u) {
+            char def_name[48] = "";
+            (void)music_playlist_next_default_name(&app->library, def_name, sizeof(def_name));
+            app->playlist_pick_track = SIZE_MAX;
+            open_name_keyboard(app, KBD_MODE_NEW_PLAYLIST, def_name, NULL);
+        } else if (playlist_node && idx == 6u && app->context_node_pos < app->groups.count) {
+            char pname[128];
+            snprintf(pname, sizeof(pname), "%s", app->groups.entries[app->context_node_pos].name);
+            popup_close(app, false);
+            open_delete_playlist_confirm(app, pname);
         } else {
             show_page(app, PAGE_LIST);
             restore_context_focus(app);
         }
         return;
     }
+    bool playlist_tracks = (app->list_mode == LIST_GROUP_TRACKS &&
+                            app->group_kind == MUSIC_GROUP_PLAYLIST);
     if (idx == 0u) {
         popup_close(app, false);
         open_details_for_path(app, app->context_path);
@@ -1681,8 +2337,37 @@ static void context_item_action(sonix_app_t *app, size_t idx)
         update_list(app);
         show_page(app, PAGE_LIST);
         restore_context_focus(app);
-    } else if (idx == 2u || idx == 3u) {
-        bool first = (idx == 2u);
+    } else if (playlist_tracks && (idx == 2u || idx == 3u)) {
+        int dir = (idx == 2u) ? -1 : 1;
+        size_t pos = app->context_track_pos;
+        bool ok = music_playlist_move_at(&app->library, app->group_title, pos, dir);
+        if (ok) {
+            rebuild_current_list(app);
+            size_t moved = (dir < 0 && pos > 0) ? pos - 1u : pos + 1u;
+            app->list_offset = (moved / LIST_ROWS) * LIST_ROWS;
+            app->context_focus_row = moved % LIST_ROWS;
+            update_list(app);
+        }
+        notify(ok ? (dir < 0 ? "已在歌单中上移" : "已在歌单中下移") : "已到达歌单边界");
+        show_page(app, PAGE_LIST);
+        restore_context_focus(app);
+    } else if (playlist_tracks && idx == 4u) {
+        size_t pos = app->context_track_pos;
+        bool ok = music_playlist_remove_at(&app->library, app->group_title, pos);
+        if (ok) {
+            rebuild_current_list(app);
+            if (pos >= app->items.count && app->items.count > 0)
+                pos = app->items.count - 1u;
+            app->list_offset = app->items.count ? (pos / LIST_ROWS) * LIST_ROWS : 0u;
+            app->context_focus_row = app->items.count ? (pos % LIST_ROWS) : 0u;
+            update_list(app);
+        }
+        notify(ok ? "已从歌单移除" : "移除失败");
+        show_page(app, PAGE_LIST);
+        restore_context_focus(app);
+    } else if ((playlist_tracks && (idx == 5u || idx == 6u)) ||
+               (!playlist_tracks && (idx == 2u || idx == 3u))) {
+        bool first = playlist_tracks ? (idx == 5u) : (idx == 2u);
         bool ok;
         if (app->list_mode == LIST_QUEUE) {
             unsigned slot = app->context_queue_pos < app->items.count && app->queue_slots
@@ -1711,6 +2396,15 @@ static void context_item_action(sonix_app_t *app, size_t idx)
         }
         show_page(app, PAGE_LIST);
         restore_context_focus(app);
+    } else if (!playlist_tracks && app->list_mode != LIST_QUEUE && idx == 4u) {
+        ssize_t lib_idx = music_library_find_path(&app->library, app->context_path);
+        if (lib_idx >= 0) {
+            open_playlist_picker(app, (size_t)lib_idx);
+        } else {
+            notify("未找到该歌曲索引");
+            show_page(app, PAGE_LIST);
+            restore_context_focus(app);
+        }
     } else if (idx == 4u && app->list_mode == LIST_QUEUE) {
         unsigned slot = app->context_queue_pos < app->items.count && app->queue_slots
                             ? app->queue_slots[app->context_queue_pos] : UINT_MAX;
@@ -1723,6 +2417,10 @@ static void context_item_action(sonix_app_t *app, size_t idx)
         notify(ok ? "已从队列移除" : "不能移除正在播放或已播曲目");
         show_page(app, PAGE_LIST);
         restore_context_focus(app);
+    } else if (idx == 6u && app->list_mode == LIST_QUEUE) {
+        char def_name[48] = "";
+        (void)music_playlist_next_default_name(&app->library, def_name, sizeof(def_name));
+        open_name_keyboard(app, KBD_MODE_SAVE_QUEUE, def_name, NULL);
     } else if (idx == 5u && app->list_mode == LIST_QUEUE) {
         music_audio_clear_queue(&app->audio);
         state_commit(app, SONIX_PERSIST_QUEUE);
@@ -1741,6 +2439,8 @@ static void format_ext_upper(const char *path, char *out, size_t out_sz)
 {
     if (!out || out_sz == 0)
         return;
+    char cue[1024];unsigned number;
+    if (epass_cue_ref_id(path,cue,sizeof cue,&number)) {snprintf(out,out_sz,"CUE");return;}
     const char *base = music_basename(path);
     const char *dot = strrchr(base, '.');
     if (!dot || !dot[1]) {
@@ -1824,7 +2524,7 @@ static void populate_context_card(sonix_app_t *app, bool is_node, size_t pos, co
         else
             snprintf(meta, sizeof(meta), "%s", ext);
         set_context_info_line(app->popup_info_meta, meta, sx(app, 256));
-        int cover_px = context_btn_count(app) > 5u ? 164 : 216;
+        int cover_px = ctx_cover_px(context_btn_count(app));
         request_ctx_cover_async(app, track_path, sx(app, cover_px));
         return;
     }
@@ -1850,7 +2550,7 @@ static void populate_context_card(sonix_app_t *app, bool is_node, size_t pos, co
         snprintf(meta, sizeof(meta), "共 %zu 首歌曲", list.count);
         char first_path[1024];
         if (music_library_copy_track(&app->library, list.indices[0], first_path, sizeof(first_path), NULL)) {
-            int cover_px = context_btn_count(app) > 5u ? 164 : 216;
+            int cover_px = ctx_cover_px(context_btn_count(app));
             request_ctx_cover_async(app, first_path, sx(app, cover_px));
         }
     } else {
@@ -1863,8 +2563,11 @@ static void populate_context_card(sonix_app_t *app, bool is_node, size_t pos, co
 size_t context_btn_count(const sonix_app_t *app)
 {
     if (app->context_is_node)
-        return 5u;
-    return app->list_mode == LIST_QUEUE ? 7u : 5u;
+        return (app->list_mode == LIST_GROUPS && app->group_kind == MUSIC_GROUP_PLAYLIST) ? 8u : 5u;
+    if (app->list_mode == LIST_QUEUE ||
+        (app->list_mode == LIST_GROUP_TRACKS && app->group_kind == MUSIC_GROUP_PLAYLIST))
+        return 8u;
+    return 6u;
 }
 
 static void open_exit_confirm(sonix_app_t *app, bool is_scan_cancel);
@@ -1888,7 +2591,12 @@ void long_context(void *user)
         open_player_menu(app, false);
         return;
     }
+    if (app->recording_session) return;
     if (app->page == PAGE_SEARCH) {
+        if (app->kbd_mode != KBD_MODE_SEARCH) {
+            commit_name_keyboard(app);
+            return;
+        }
         open_search_menu(app);
         return;
     }
@@ -1906,37 +2614,71 @@ void long_context(void *user)
         if (is_context_node_row(app, pos)) {
             app->context_is_node = true;
             app->context_node_pos = pos;
+            bool pl_node = (app->list_mode == LIST_GROUPS &&
+                            app->group_kind == MUSIC_GROUP_PLAYLIST);
             populate_context_card(app, true, pos, NULL);
             lv_label_set_text(app->popup_labels[0], "播放全部");
             lv_label_set_text(app->popup_labels[1], "随机播放");
             lv_label_set_text(app->popup_labels[2], "加入播放队列");
             lv_label_set_text(app->popup_labels[3],
                               app->list_mode == LIST_BROWSER ? "打开目录" : "查看歌曲");
-            lv_label_set_text(app->popup_labels[4], "返回");
-            popup_open(app, MENU_CONTEXT, 5u, 0u);
+            if (pl_node) {
+                lv_label_set_text(app->popup_labels[4], "重命名歌单");
+                lv_label_set_text(app->popup_labels[5], "新建歌单");
+                lv_label_set_text(app->popup_labels[6], "删除歌单");
+                lv_label_set_text(app->popup_labels[7], "返回");
+                popup_open(app, MENU_CONTEXT, 8u, 0u);
+            } else if (context_cue_whole(app,pos)>=0) {
+                lv_label_set_text(app->popup_labels[0],"播放整轨");
+                lv_label_set_text(app->popup_labels[1],"整轨随机播放");
+                lv_label_set_text(app->popup_labels[2],"整轨加入队列");
+                lv_label_set_text(app->popup_labels[4],"整轨加入歌单");
+                lv_label_set_text(app->popup_labels[5],"整轨收藏 / 取消");
+                lv_label_set_text(app->popup_labels[6],"全部分轨加入歌单");
+                lv_label_set_text(app->popup_labels[7],"返回");
+                popup_open(app,MENU_CONTEXT,8u,0u);
+            } else {
+                lv_label_set_text(app->popup_labels[4], "返回");
+                popup_open(app, MENU_CONTEXT, 5u, 0u);
+            }
             return;
         }
         notify("请先选中一首歌曲");
         return;
     }
     app->context_is_node = false;
+    app->context_track_pos = app->list_offset + app->context_focus_row;
+    bool playlist_tracks = (app->list_mode == LIST_GROUP_TRACKS &&
+                            app->group_kind == MUSIC_GROUP_PLAYLIST);
     populate_context_card(app, false, 0, app->context_path);
     lv_label_set_text(app->popup_labels[0], "歌曲详情");
     bool is_fav = sonix_state_is_fav(&app->state_cfg, app->context_path);
     lv_label_set_text(app->popup_labels[1], is_fav ? "取消收藏" : "添加到收藏");
     bool queue_row = app->list_mode == LIST_QUEUE;
     app->context_queue_pos = app->list_offset + app->context_focus_row;
-    lv_label_set_text(app->popup_labels[2], queue_row ? "队列中上移" : "下一首播放");
-    lv_label_set_text(app->popup_labels[3], queue_row ? "队列中下移" : "加入播放队列");
-    if (queue_row) {
+    if (playlist_tracks) {
+        lv_label_set_text(app->popup_labels[2], "歌单中上移");
+        lv_label_set_text(app->popup_labels[3], "歌单中下移");
+        lv_label_set_text(app->popup_labels[4], "从歌单移除");
+        lv_label_set_text(app->popup_labels[5], "下一首播放");
+        lv_label_set_text(app->popup_labels[6], "加入播放队列");
+        lv_label_set_text(app->popup_labels[7], "返回");
+        popup_open(app, MENU_CONTEXT, 8u, 0u);
+    } else if (queue_row) {
+        lv_label_set_text(app->popup_labels[2], "队列中上移");
+        lv_label_set_text(app->popup_labels[3], "队列中下移");
         lv_label_set_text(app->popup_labels[4], "从队列移除");
         lv_label_set_text(app->popup_labels[5], "清空播放队列");
-        lv_label_set_text(app->popup_labels[6], "返回");
+        lv_label_set_text(app->popup_labels[6], "保存为新歌单");
+        lv_label_set_text(app->popup_labels[7], "返回");
+        popup_open(app, MENU_CONTEXT, 8u, 0u);
     } else {
-        lv_label_set_text(app->popup_labels[4], "返回");
+        lv_label_set_text(app->popup_labels[2], "下一首播放");
+        lv_label_set_text(app->popup_labels[3], "加入播放队列");
+        lv_label_set_text(app->popup_labels[4], "加入歌单");
+        lv_label_set_text(app->popup_labels[5], "返回");
+        popup_open(app, MENU_CONTEXT, 6u, app->list_mode == LIST_FAVS ? 1u : 0u);
     }
-    popup_open(app, MENU_CONTEXT, queue_row ? 7u : 5u,
-               app->list_mode == LIST_FAVS ? 1u : 0u);
 }
 
 void back(sonix_app_t *app)
@@ -1962,19 +2704,32 @@ void back(sonix_app_t *app)
     }
     if (app->popup_kind != MENU_NONE) {
         popup_menu_kind_t k = app->popup_kind;
-        if (k == MENU_PLAY_TOOLS) {
+        if (app->recording_session && k==MENU_RECORD_MARK_EDIT) {
+            app->recording_cursor_visible=false;app->recording_pick_edit=false;
+            open_recording_menu(app);return;
+        }
+        if (k == MENU_AB_EDIT) {
+            finish_ab_edit(app,false);
+        } else if (k == MENU_PLAY_TOOLS) {
             app->more_quick = false;
             update_more_overlay(app);
             popup_open(app, MENU_MORE, MORE_ITEMS, 7u);
         } else if (k == MENU_MORE) {
             close_more_overlay(app);
-        } else if (k == MENU_CONTEXT) {
+        } else if (k == MENU_CONTEXT || k == MENU_PLAYLIST_PICK) {
+            app->playlist_pick_track = SIZE_MAX;
             show_page(app, PAGE_LIST);
             restore_context_focus(app);
         } else {
             popup_close(app, true);
         }
         return;
+    }
+    if (app->recording_session && app->page==PAGE_PLAYER) {
+        app->exit_requested=true;return;
+    }
+    if (app->recording_session && app->page!=PAGE_PLAYER) {
+        show_page(app,PAGE_PLAYER);lv_group_focus_obj(app->play_btn);return;
     }
     if (app->page == PAGE_LIST && app->list_mode != LIST_GUIDE && app->quick_return_player) {
         app->quick_return_player = false;
@@ -1989,6 +2744,13 @@ void back(sonix_app_t *app)
         snprintf(app->bench_status_text, sizeof(app->bench_status_text), "测试已取消");
     }
     if (app->page == PAGE_SEARCH) {
+        if (app->kbd_mode != KBD_MODE_SEARCH) {
+            app->kbd_mode = KBD_MODE_SEARCH;
+            app->playlist_pick_track = SIZE_MAX;
+            show_page(app, PAGE_LIST);
+            restore_context_focus(app);
+            return;
+        }
         show_page(app, PAGE_LIST);
         return;
     }
@@ -2213,6 +2975,11 @@ void list_ui(sonix_app_t *app)
         app->list_names[i] = label(app->list_rows[i], app->font_body, 0xffffff,
                                    sx(app, 12), sy(app, 4), sx(app, 312),
                                    sy(app, 28), "");
+        app->list_tags[i] = label(app->list_rows[i], app->font_body, 0x9bc8ff,
+                                  sx(app, 12), sy(app, 4), sx(app, 68),
+                                  sy(app, 28), "");
+        lv_label_set_long_mode(app->list_tags[i], LV_LABEL_LONG_CLIP);
+        lv_obj_add_flag(app->list_tags[i], LV_OBJ_FLAG_HIDDEN);
         lv_label_set_long_mode(app->list_names[i], LV_LABEL_LONG_DOT);
         app->list_values[i] = label(app->list_rows[i], app->font_small, 0x9bc8ff,
                                     sx(app, 188), sy(app, 7), sx(app, 136),
@@ -2313,9 +3080,9 @@ void search_ui(sonix_app_t *app)
 
     app->search_scope_btn = box(app->search_page, sx(app, 11 + 9 * 34), sy(app, 54 + 3 * 43),
                                 sx(app, 31), sy(app, 37), sx(app, 5), 0x343944);
-    lv_obj_t *ml = label(app->search_scope_btn, app->font_small, 0xffffff,
-                         sx(app, 0), sy(app, 6), sx(app, 31), sy(app, 25), "...");
-    lv_obj_set_style_text_align(ml, LV_TEXT_ALIGN_CENTER, 0);
+    app->search_scope_lbl = label(app->search_scope_btn, app->font_small, 0xffffff,
+                                  sx(app, 0), sy(app, 6), sx(app, 31), sy(app, 25), "...");
+    lv_obj_set_style_text_align(app->search_scope_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_add_event_cb(app->search_scope_btn, search_scope_cb, LV_EVENT_CLICKED, NULL);
 
     for (int i = 0; i < 36; ++i) {
@@ -2444,6 +3211,8 @@ void player_ui(sonix_app_t *app)
     lv_obj_set_style_outline_pad(app->player_progress, 3, LV_STATE_FOCUSED);
     lv_obj_add_flag(app->player_progress, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(app->player_progress, progress_cb, LV_EVENT_CLICKED, NULL);
+    epass_timeline_init(&app->timeline,app->player,sx(app,14),sy(app,453),
+                        sx(app,332),sy(app,28),app->font_mini);
     app->player_time = label(app->player, app->font_small, 0xa0a0a0,
                               sx(app, 20), sy(app, 491), sx(app, 105), sy(app, 27), "00:00");
     app->player_total = label(app->player, app->font_small, 0xa0a0a0,
@@ -2477,7 +3246,7 @@ static void popup_open(sonix_app_t *app, popup_menu_kind_t kind, size_t count, s
     lv_obj_set_flag(app->popup_info_sub, LV_OBJ_FLAG_HIDDEN, !is_ctx);
     lv_obj_set_flag(app->popup_info_meta, LV_OBJ_FLAG_HIDDEN, !is_ctx);
     if (is_ctx) {
-        int cover_px = count > 5u ? 164 : 216;
+        int cover_px = ctx_cover_px(count);
         lv_obj_set_size(app->popup_thumb_box, sx(app, cover_px), sy(app, cover_px));
         lv_obj_set_size(app->popup_thumb_img, sx(app, cover_px), sy(app, cover_px));
         lv_obj_set_pos(app->popup_thumb_icon, 0, sy(app, (cover_px - 32) / 2));
@@ -2504,8 +3273,10 @@ static void popup_open(sonix_app_t *app, popup_menu_kind_t kind, size_t count, s
 
     lv_obj_remove_flag(app->popup_overlay, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(app->popup_overlay);
-    if (kind == MENU_SEARCH)
-        lv_obj_set_pos(app->popup_overlay, sx(app, 40), sy(app, 118));
+    if (kind == MENU_AB_EDIT || kind == MENU_CUE_MARKS || kind == MENU_RECORD_MARK_EDIT || kind == MENU_RECORDING_TOOLS)
+        lv_obj_align(app->popup_overlay,LV_ALIGN_TOP_MID,0,sy(app,28));
+    else if (kind == MENU_SEARCH)
+        lv_obj_align(app->popup_overlay, LV_ALIGN_TOP_MID, 0, sy(app, 118));
     else
         lv_obj_center(app->popup_overlay);
     lv_obj_move_foreground(app->popup_overlay);
@@ -2591,6 +3362,7 @@ static quick_action_t quick_slot_action(const sonix_app_t *app, int idx, const c
 
 void open_quick_menu(sonix_app_t *app)
 {
+    if (app->recording_session) {open_recording_menu(app);return;}
     if (!app->popup_overlay || app->popup_kind != MENU_NONE)
         return;
     lv_label_set_text(app->popup_title, "快捷菜单");
@@ -2670,9 +3442,14 @@ static void popup_item_cb(lv_event_t *event)
     switch (app->popup_kind) {
     case MENU_MORE: more_item_action(app, idx); break;
     case MENU_PLAY_TOOLS: play_tools_action(app, idx); break;
+    case MENU_AB_EDIT: ab_menu_action(app,idx); break;
+    case MENU_CUE_MARKS: cue_menu_action(app,idx); break;
+    case MENU_RECORDING_TOOLS: recording_tools_action(app,idx); break;
+    case MENU_RECORD_MARK_EDIT: recording_marker_action(app,idx); break;
     case MENU_QUICK: quick_item_action(app, idx); break;
     case MENU_CONTEXT: context_item_action(app, idx); break;
     case MENU_SEARCH: search_menu_action(app, idx); break;
+    case MENU_PLAYLIST_PICK: playlist_pick_action(app, idx); break;
     default: break;
     }
 }
@@ -2680,11 +3457,11 @@ static void popup_item_cb(lv_event_t *event)
 void popup_menu_ui(sonix_app_t *app)
 {
     app->popup_overlay = box(lv_layer_top(), sx(app, 40), sy(app, 120),
-                             sx(app, 280), sy(app, 320), sx(app, 10), 0x26282c);
+                             sx(app, 280), sy(app, 320), sx(app, 10), EPASS_COL_CARD);
     lv_obj_set_height(app->popup_overlay, LV_SIZE_CONTENT);
     lv_obj_set_style_max_height(app->popup_overlay, sy(app, 560), 0);
     lv_obj_set_style_border_width(app->popup_overlay, 1, 0);
-    lv_obj_set_style_border_color(app->popup_overlay, lv_color_hex(0x3e424a), 0);
+    lv_obj_set_style_border_color(app->popup_overlay, lv_color_hex(EPASS_COL_CARD_BORDER), 0);
     lv_obj_set_flex_flow(app->popup_overlay, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(app->popup_overlay, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -2761,7 +3538,7 @@ static const char *scan_stage_name(lib_scan_stage_t st)
 
 void update_scan_modal(sonix_app_t *app)
 {
-    if (!app->scan_overlay)
+    if (!app->scan_overlay || !app->scan_modal_open)
         return;
     unsigned seq = atomic_load(&app->library.scan_seq);
     lib_scan_stage_t st = LIB_STAGE_IDLE;
@@ -2770,15 +3547,21 @@ void update_scan_modal(sonix_app_t *app)
     music_library_copy_progress(&app->library, &st, &done, &total, msg, sizeof(msg));
 
     bool active = atomic_load(&app->library.scanning) || atomic_load(&app->library.indexing);
-    if (seq == app->shown_scan_seq && app->scan_modal_open &&
-        (st != LIB_STAGE_DONE || active))
+    uint32_t now = now_ms();
+    if (active && (seq == app->shown_scan_seq ||
+                   (uint32_t)(now - app->scan_ui_ms) < 120u))
         return;
+    if (!active && seq == app->shown_scan_seq && !app->scan_modal_startup &&
+        !app->scan_was_active)
+        return;
+    app->scan_ui_ms = now;
+    app->scan_was_active = active;
     app->shown_scan_seq = seq;
 
     lv_label_set_text(app->scan_stage_lbl, scan_stage_name(st));
     unsigned pct = 0;
     if (st == LIB_STAGE_SCAN_DIR) {
-        pct = done ? (5u + (done % 20u)) : 5u;
+        pct = 5u;
         lv_label_set_text_fmt(app->scan_count_lbl, "已发现 %u 首音频文件", done);
     } else if (st == LIB_STAGE_INDEX_TAGS) {
         pct = total ? (25u + (done * 65u) / total) : 50u;
@@ -2816,12 +3599,16 @@ void update_scan_modal(sonix_app_t *app)
         lv_label_set_text(app->scan_btn_lbl,
                           (!active && st == LIB_STAGE_DONE) ? "完成" : "取消");
 
-    if (app->scan_blocking && !active && st == LIB_STAGE_DONE) {
+    if (app->scan_modal_startup && !active && st == LIB_STAGE_DONE) {
         app->scan_blocking = false;
+        app->scan_modal_startup = false;
+        if (atomic_load(&app->library.db_failed) ||
+            strncmp(msg, "[4/4] 完成", strlen("[4/4] 完成")) != 0)
+            return;
         if (app->exit_open && app->exit_is_scan_cancel)
             close_exit_menu(app);
         close_scan_modal(app);
-        notify("首次建库扫描完成");
+        notify("曲库扫描完成");
     }
     if (app->page == PAGE_LIST && app->list_mode == LIST_SETTINGS)
         update_settings(app);
@@ -2837,7 +3624,14 @@ void open_scan_modal(sonix_app_t *app, bool startup_initial)
     app->scan_modal_open = true;
     lv_label_set_text(app->scan_title_lbl,
                       startup_initial ? "首次建库扫描" : "重新扫描曲库");
-    update_scan_modal(app);
+    app->scan_ui_ms = now_ms();
+    app->scan_was_active = false;
+    app->shown_scan_seq = UINT_MAX;
+    lv_label_set_text(app->scan_stage_lbl, "准备扫描...");
+    lv_label_set_text(app->scan_count_lbl, "初始化...");
+    lv_label_set_text(app->scan_log_lbl, "等待扫描信息...");
+    lv_label_set_text(app->scan_btn_lbl, "取消");
+    lv_bar_set_value(app->scan_bar, 0, LV_ANIM_OFF);
     lv_obj_remove_flag(app->scan_overlay, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(app->scan_overlay);
     lv_obj_center(app->scan_overlay);
@@ -2942,6 +3736,8 @@ static void close_exit_menu(sonix_app_t *app)
     cursor_cancel(app);
     app->exit_open = false;
     app->exit_is_scan_cancel = false;
+    app->exit_is_delete_playlist = false;
+    app->confirm_playlist_name[0] = '\0';
     if (app->exit_overlay)
         lv_obj_add_flag(app->exit_overlay, LV_OBJ_FLAG_HIDDEN);
     if (app->scan_modal_open && app->scan_btn) {
@@ -2950,6 +3746,19 @@ static void close_exit_menu(sonix_app_t *app)
         lv_group_focus_obj(app->scan_btn);
     } else {
         populate_page_nav(app, app->page);
+    }
+}
+
+static void exit_layout(sonix_app_t *app, bool background)
+{
+    app->exit_count = background ? 3 : 2;
+    int width = background ? 72 : 104;
+    int step = background ? 78 : 120;
+    for (unsigned i = 0; i < 3; ++i) {
+        lv_obj_set_flag(app->exit_btns[i], LV_OBJ_FLAG_HIDDEN, i >= app->exit_count);
+        lv_obj_set_x(app->exit_btns[i], sx(app, 16 + (int)i * step));
+        lv_obj_set_width(app->exit_btns[i], sx(app, width));
+        lv_obj_set_width(app->exit_btn_labels[i], sx(app, width - 8));
     }
 }
 
@@ -2962,6 +3771,11 @@ static void open_exit_confirm(sonix_app_t *app, bool is_scan_cancel)
     epass_adjust_cancel(&app->editor.hold);
     app->exit_open = true;
     app->exit_is_scan_cancel = is_scan_cancel;
+    app->exit_is_delete_playlist = false;
+    app->confirm_playlist_name[0] = '\0';
+    bool background = !is_scan_cancel && app->session_available &&
+                      !app->recording_session && atomic_load(&app->audio.running);
+    exit_layout(app, background);
     if (is_scan_cancel) {
         lv_label_set_text(app->exit_title_lbl,
                           app->scan_blocking ? "中止初始化？" : "取消扫描？");
@@ -2972,14 +3786,39 @@ static void open_exit_confirm(sonix_app_t *app, bool is_scan_cancel)
                           app->scan_blocking ? "确认退出" : "确认取消");
     } else {
         lv_label_set_text(app->exit_title_lbl, "退出播放器？");
-        lv_label_set_text(app->exit_sub_lbl, "确认后将停止播放并保存进度");
+        lv_label_set_text(app->exit_sub_lbl, background ? "可继续在后台播放" : "确认后将停止播放并保存进度");
         lv_label_set_text(app->exit_btn_labels[0], "取消");
-        lv_label_set_text(app->exit_btn_labels[1], "确认退出");
+        lv_label_set_text(app->exit_btn_labels[1], background ? "退出" : "确认退出");
+        lv_label_set_text(app->exit_btn_labels[2], "后台");
     }
     lv_obj_remove_flag(app->exit_overlay, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(app->exit_overlay);
     epass_nav_begin_page(&app->nav);
-    for (int i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < app->exit_count; ++i)
+        epass_nav_add(&app->nav, app->exit_btns[i]);
+    lv_group_focus_obj(app->exit_btns[0]);
+}
+
+static void open_delete_playlist_confirm(sonix_app_t *app, const char *name)
+{
+    if (!app->exit_overlay || app->exit_open || !name || !name[0])
+        return;
+    cursor_cancel(app);
+    epass_adjust_cancel(&app->details_adjust);
+    epass_adjust_cancel(&app->editor.hold);
+    app->exit_open = true;
+    app->exit_is_scan_cancel = false;
+    app->exit_is_delete_playlist = true;
+    exit_layout(app, false);
+    snprintf(app->confirm_playlist_name, sizeof(app->confirm_playlist_name), "%s", name);
+    lv_label_set_text(app->exit_title_lbl, "删除歌单？");
+    lv_label_set_text(app->exit_sub_lbl, name);
+    lv_label_set_text(app->exit_btn_labels[0], "取消");
+    lv_label_set_text(app->exit_btn_labels[1], "确认删除");
+    lv_obj_remove_flag(app->exit_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(app->exit_overlay);
+    epass_nav_begin_page(&app->nav);
+    for (unsigned i = 0; i < app->exit_count; ++i)
         epass_nav_add(&app->nav, app->exit_btns[i]);
     lv_group_focus_obj(app->exit_btns[0]);
 }
@@ -2990,15 +3829,39 @@ static void exit_item_cb(lv_event_t *event)
     if (!app->exit_open)
         return;
     lv_obj_t *target = lv_event_get_target(event);
+    if (target == app->exit_btns[2] && app->exit_count == 3) {
+        if (!atomic_load(&app->audio.running)) {
+            close_exit_menu(app);
+            notify("当前播放已结束");
+            return;
+        }
+        app->background_requested = true;
+        app->exit_requested = true;
+        return;
+    }
     if (target == app->exit_btns[1]) {
         bool scan_cancel = app->exit_is_scan_cancel;
+        bool del_pl = app->exit_is_delete_playlist;
         bool exit_after_cancel = scan_cancel && app->scan_blocking;
+        char pname[128];
+        snprintf(pname, sizeof(pname), "%s", app->confirm_playlist_name);
         cursor_cancel(app);
         app->exit_open = false;
         app->exit_is_scan_cancel = false;
+        app->exit_is_delete_playlist = false;
+        app->confirm_playlist_name[0] = '\0';
         if (app->exit_overlay)
             lv_obj_add_flag(app->exit_overlay, LV_OBJ_FLAG_HIDDEN);
-        if (scan_cancel) {
+        if (del_pl) {
+            bool ok = music_playlist_delete(&app->library, pname);
+            if (ok && app->list_mode == LIST_GROUPS &&
+                app->group_kind == MUSIC_GROUP_PLAYLIST) {
+                rebuild_current_list(app);
+                update_list(app);
+            }
+            show_page(app, PAGE_LIST);
+            notify(ok ? "已删除歌单" : "删除歌单失败");
+        } else if (scan_cancel) {
             music_library_cancel_async(&app->library);
             if (exit_after_cancel) {
                 app->scan_blocking = false;
@@ -3020,11 +3883,11 @@ static void exit_item_cb(lv_event_t *event)
 
 void exit_ui(sonix_app_t *app)
 {
-    static const char *const titles[2] = { "取消", "确认退出" };
+    static const char *const titles[3] = { "取消", "确认退出", "后台" };
     app->exit_overlay = box(lv_layer_top(), sx(app, 52), sy(app, 236),
-                            sx(app, 256), sy(app, 148), sx(app, 10), 0x26282c);
+                            sx(app, 256), sy(app, 148), sx(app, 10), EPASS_COL_CARD);
     lv_obj_set_style_border_width(app->exit_overlay, 1, 0);
-    lv_obj_set_style_border_color(app->exit_overlay, lv_color_hex(0x3e424a), 0);
+    lv_obj_set_style_border_color(app->exit_overlay, lv_color_hex(EPASS_COL_CARD_BORDER), 0);
 
     app->exit_title_lbl = label(app->exit_overlay, app->font_body, 0xffffff,
                                 sx(app, 16), sy(app, 16), sx(app, 224), sy(app, 26), "退出播放器？");
@@ -3034,7 +3897,7 @@ void exit_ui(sonix_app_t *app)
                               sx(app, 12), sy(app, 46), sx(app, 232), sy(app, 22), "确认后将停止播放并保存进度");
     lv_obj_set_style_text_align(app->exit_sub_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         app->exit_btns[i] = box(app->exit_overlay, sx(app, i == 0 ? 16 : 136), sy(app, 86),
                                 sx(app, 104), sy(app, 42), sx(app, 8), 0x343840);
         lv_obj_set_style_bg_color(app->exit_btns[i],
@@ -3046,6 +3909,7 @@ void exit_ui(sonix_app_t *app)
         lv_obj_set_style_text_align(app->exit_btn_labels[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_add_event_cb(app->exit_btns[i], exit_item_cb, LV_EVENT_CLICKED, NULL);
     }
+    exit_layout(app, false);
     lv_obj_add_flag(app->exit_overlay, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -3149,7 +4013,7 @@ void update_list(sonix_app_t *app)
         else if (app->list_mode == LIST_MOST_PLAYED)
             heading = "常听";
         else if (app->list_mode == LIST_QUEUE)
-            heading = "播放队列";
+            heading = app->recording_session ? "录音队列" : "播放队列";
         else if (app->list_mode == LIST_SEARCH)
             heading = "搜索结果";
 
@@ -3194,6 +4058,9 @@ void update_list(sonix_app_t *app)
             lv_obj_set_flag(app->list_values[row], LV_OBJ_FLAG_HIDDEN, !(visible && show_values));
             lv_obj_set_style_text_color(app->list_values[row], lv_color_hex(0x9bc8ff), 0);
         }
+        if (app->list_tags[row])
+            lv_obj_add_flag(app->list_tags[row], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(app->list_names[row], sx(app, 12));
         lv_obj_set_width(app->list_names[row],
                          sx(app, !show_values ? 312 : (is_settings_action ? 236 : 172)));
         if (!visible)
@@ -3220,23 +4087,43 @@ void update_list(sonix_app_t *app)
                      "%s", app->groups.entries[index].name);
             snprintf(app->list_meta_cache[row], sizeof(app->list_meta_cache[row]),
                      "共 %zu 首歌曲", app->groups.entries[index].track_count);
+            if (app->group_kind == MUSIC_GROUP_PLAYLIST)
+                snprintf(app->list_meta_cache[row], sizeof(app->list_meta_cache[row]), "本地歌单");
             snprintf(app->list_badge_cache[row], sizeof(app->list_badge_cache[row]),
                      "%s", group_kind_title(app->group_kind));
             app->list_badge_color[row] = 0x9ea8b8;
         } else if (app->list_mode == LIST_BROWSER) {
             const music_browser_entry_t *entry = &app->browser.entries[index];
             if (entry->is_dir) {
-                snprintf(title, sizeof(title), "[目录] %s", entry->name);
+                snprintf(title, sizeof(title), "%s", entry->name);
+                epass_browse_tag_style_t style = epass_browse_tag_style(
+                    entry->cue_group ? EPASS_BROWSE_TAG_CUE_GROUP : EPASS_BROWSE_TAG_DIRECTORY);
+                if (app->list_tags[row]) {
+                    lv_label_set_text(app->list_tags[row], style.text);
+                    lv_obj_set_style_text_color(app->list_tags[row], lv_color_hex(style.color), 0);
+                    lv_obj_remove_flag(app->list_tags[row], LV_OBJ_FLAG_HIDDEN);
+                }
+                lv_obj_set_x(app->list_names[row], sx(app, 80));
+                lv_obj_set_width(app->list_names[row], sx(app, 244));
                 snprintf(app->list_sub_cache[row], sizeof(app->list_sub_cache[row]),
-                         "文件夹: %s", entry->name);
+                         "%s", entry->cue_group ? "CUE 分轨" : entry->name);
                 snprintf(app->list_meta_cache[row], sizeof(app->list_meta_cache[row]),
                          "%s", app->browser_dir ? app->browser_dir : "/sd/music");
                 snprintf(app->list_badge_cache[row], sizeof(app->list_badge_cache[row]),
-                         "目录");
-                app->list_badge_color[row] = 0x9ea8b8;
+                         "%s", entry->cue_group ? "分轨" : "目录");
+                app->list_badge_color[row] = entry->cue_group ? style.color : 0x9ea8b8;
             } else {
-                populate_track_row(app, row, entry->track_index, entry->name,
+                const char *display=entry->name;
+                if (!entry->whole_cue && strlen(entry->name)==2 &&
+                    isdigit((unsigned char)entry->name[0]) && isdigit((unsigned char)entry->name[1]))
+                    display=NULL;
+                populate_track_row(app, row, entry->track_index, display,
                                    title, sizeof(title));
+                if (entry->whole_cue) {
+                    snprintf(title, sizeof(title), "全轨播放");
+                    snprintf(app->list_badge_cache[row], sizeof(app->list_badge_cache[row]), "CUE");
+                    app->list_badge_color[row] = 0x9bc8ff;
+                }
             }
         } else {
             populate_track_row(app, row, app->items.indices[index], NULL,
@@ -3377,6 +4264,108 @@ void update_repeat_icon(sonix_app_t *app, play_mode_t mode)
     lv_obj_set_style_image_recolor_opa(app->player_repeat_icon, LV_OPA_COVER, 0);
 }
 
+static void load_recording_markers(sonix_app_t *app,const char *path)
+{
+    unsigned marks[98];
+    unsigned n=epass_cue_recording_load(path,player_span_ms(app),marks,98);
+    if (!app->cue) app->cue=calloc(1,sizeof *app->cue);
+    if (!app->cue) return;
+    app->cue->count=n+1;
+    app->cue->tracks[0].number=0;
+    strcpy(app->cue->tracks[0].title,"录音起点");
+    app->cue_marks[0]=0;app->cue_mark_numbers[0]=0;
+    for (unsigned i=0;i<n;i++) {
+        app->cue_marks[i+1]=marks[i];
+        app->cue_mark_numbers[i+1]=i+1;
+        app->cue->tracks[i+1].number=i+1;
+        snprintf(app->cue->tracks[i+1].title,sizeof app->cue->tracks[i+1].title,"标记 %u",i+1);
+    }
+    app->cue_virtual=false;app->cue_full_view=true;app->cue_chapter=UINT_MAX;
+    if (app->timeline.view) lv_obj_invalidate(app->timeline.view);
+}
+
+static void cue_load_for_track(sonix_app_t *app,const char *path,bool whole)
+{
+    if (!strcmp(app->cue_path,path)) return;
+    if (app->recording_session) {
+        if (app->popup_kind==MENU_CUE_MARKS || app->popup_kind==MENU_RECORD_MARK_EDIT)
+            popup_close(app,true);
+        app->recording_cursor_visible=app->recording_cursor_edit=app->seek_editing=false;
+        snprintf(app->cue_path,sizeof app->cue_path,"%s",path);
+        load_recording_markers(app,path);
+        return;
+    }
+    if (app->popup_kind==MENU_CUE_MARKS) popup_close(app,true);
+    bool was_virtual=app->cue_virtual,was_full=app->cue_full_view;
+    app->cue_virtual=app->cue_full_view=false;
+    free(app->cue);app->cue=NULL;app->cue_chapter=UINT_MAX;
+    snprintf(app->cue_path,sizeof app->cue_path,"%s",path);
+    char name[1024], media[1024];
+    unsigned number;
+    bool virtual_track=epass_cue_ref_id(path,name,sizeof name,&number);
+    if (virtual_track) {
+        epass_cue_ref_t ref;
+        if (!epass_cue_ref_resolve(path,&ref)) return;
+        snprintf(media,sizeof media,"%s",ref.audio);
+    } else {
+        int n=snprintf(name,sizeof name,"%s",path);
+        if (n<0 || (size_t)n>=sizeof name) return;
+        snprintf(media,sizeof media,"%s",path);
+        char *dot=strrchr(name,'.'), *slash=strrchr(name,'/');
+        if (!dot || (slash && dot<slash) || (size_t)(dot-name)+5>sizeof name) return;
+        strcpy(dot,".cue");
+        if (access(name,R_OK)) {
+            strcpy(dot,".CUE");
+            if (access(name,R_OK) && (!whole || !epass_cue_find_for_audio(path,name,sizeof name))) return;
+        }
+    }
+    bool preserve=virtual_track && was_virtual &&
+                  !strcmp(app->cue_document,name) && was_full;
+    epass_cue_t *cue=malloc(sizeof *cue);
+    if (!cue) return;
+    const char *base=strrchr(media,'/');
+    base=base ? base+1 : media;
+    bool ok=epass_cue_read(name,cue);
+    if (ok) {
+        size_t count=0;
+        for (size_t i=0;i<cue->count;i++)
+            if (!strcmp(cue->tracks[i].file,base)) cue->tracks[count++]=cue->tracks[i];
+        cue->count=count;
+        ok=count>0;
+    }
+    if (!ok) {free(cue);app->cue_virtual=app->cue_full_view=false;return;}
+    app->cue=cue;
+    app->cue_virtual=virtual_track;
+    app->cue_full_view=!virtual_track || preserve;
+    snprintf(app->cue_document,sizeof app->cue_document,"%s",name);
+    snprintf(app->cue_media,sizeof app->cue_media,"%s",media);
+    for (size_t i=0;i<cue->count;i++) {
+        app->cue_marks[i]=epass_cue_ms(cue->tracks[i].frame);
+        app->cue_mark_numbers[i]=cue->tracks[i].number;
+    }
+    if (app->timeline.view) lv_obj_invalidate(app->timeline.view);
+}
+
+static void cue_refresh_chapter(sonix_app_t *app,unsigned ms)
+{
+    if (!app->cue) return;
+    if (app->cue_virtual) {
+        if (!atomic_load(&app->audio.duration)) return;
+        ms+=atomic_load(&app->audio.segment_start_ms);
+    }
+    unsigned i=0;
+    while (i+1<app->cue->count && app->cue_marks[i+1]<=ms+1) ++i;
+    if (app->cue_chapter==i) return;
+    app->cue_chapter=i;
+    if (app->recording_session) return;
+    const epass_cue_track_t *entry=&app->cue->tracks[i];
+    if (*entry->title) marquee_set_text(app->player_title,entry->title);
+    char detail[320];
+    snprintf(detail,sizeof detail,"%s %02u/%02u · %s",app->cue_full_view ? "全轨" : "单曲",i+1,(unsigned)app->cue->count,
+             *entry->performer ? entry->performer : app->cue->title);
+    marquee_set_text(app->player_detail,detail);
+}
+
 static void refresh_tags_and_schedule_cover(sonix_app_t *app, const char *path)
 {
     sonix_tags_t tags = {0};
@@ -3388,6 +4377,7 @@ static void refresh_tags_and_schedule_cover(sonix_app_t *app, const char *path)
 
     char title[128];
     music_display_title(path, &tags, title, sizeof(title));
+    if (app->recording_session) snprintf(title,sizeof title,"%s",music_basename(path));
     marquee_set_text(app->player_title, title);
 
     const char *artist = sonix_tags_display_artist(&tags);
@@ -3400,7 +4390,15 @@ static void refresh_tags_and_schedule_cover(sonix_app_t *app, const char *path)
         snprintf(detail, sizeof(detail), "%s", tags.album);
     else
         snprintf(detail, sizeof(detail), "未知艺术家");
+    if (app->recording_session) {
+        char fmt[128],br[48];
+        music_track_format_info(path,atomic_load(&app->audio.duration),fmt,sizeof fmt,br,sizeof br);
+        snprintf(detail,sizeof detail,"录音 · %s",*fmt ? fmt : "WAV");
+    }
     marquee_set_text(app->player_detail, detail);
+    cue_load_for_track(app,path,tags.cue_whole);
+    app->cue_chapter=UINT_MAX;
+    cue_refresh_chapter(app,atomic_load(&app->audio.elapsed_ms));
 
     if (strcmp(path, app->cover_loaded_path) != 0) {
         lv_obj_add_flag(app->player_cover_img, LV_OBJ_FLAG_HIDDEN);
@@ -3421,9 +4419,30 @@ static void refresh_tags_and_schedule_cover(sonix_app_t *app, const char *path)
     }
     lyrics_free(&app->lyrics);
     reset_lyric_cache(app);
-    lyrics_load(path, title, &app->lyrics);
+    if (!app->recording_session) lyrics_load(path,title,&app->lyrics);
     refresh_lyrics_view(app, atomic_load(&app->audio.elapsed_ms),
                         atomic_load(&app->audio.duration));
+}
+
+static void update_playback_accounting(sonix_app_t *app)
+{
+    if (app->recording_session)
+        return;
+    unsigned seq = atomic_load(&app->audio.track_seq);
+    char path[1024];
+    if (!music_audio_current_path(&app->audio, path, sizeof path))
+        return;
+    if (seq != app->playback_count_seq) {
+        app->playback_count_seq = seq;
+        app->counted_current = false;
+        state_commit(app, SONIX_PERSIST_CFG | SONIX_PERSIST_QUEUE);
+    }
+    if (!app->counted_current && atomic_load(&app->audio.elapsed_ms) >= PLAYCOUNT_MIN_MS &&
+        atomic_load(&app->audio.state) == MUSIC_PLAYING) {
+        sonix_state_inc_playcount(&app->state_cfg, path);
+        state_commit(app, SONIX_PERSIST_COUNTS);
+        app->counted_current = true;
+    }
 }
 
 static void refresh_state(sonix_app_t *app)
@@ -3444,20 +4463,26 @@ static void refresh_state(sonix_app_t *app)
         app->last_library_ui_ms = ui_now;
         bool scanning = atomic_load(&app->library.scanning);
         bool indexing = indexing_now;
+        size_t visible=app->library.count;
+        if (!scanning && !indexing) {
+            music_index_list_t all={0};
+            if (music_filter_all(&app->library,&all)) visible=all.count;
+            music_index_list_close(&all);
+        }
         if (scanning)
             lv_label_set_text(app->home_status, "正在扫描曲库...");
         else if (indexing)
-            lv_label_set_text_fmt(app->home_status, "%zu 首歌曲（索引标签中）", app->library.count);
+            lv_label_set_text_fmt(app->home_status, "%zu 首歌曲（索引标签中）", visible);
         else if (atomic_load(&app->library.db_failed))
             lv_label_set_text_fmt(app->home_status, "索引失败: %.32s",
                                   app->library.db_error);
         else if (atomic_load(&app->library.db_rebuilt))
-            lv_label_set_text_fmt(app->home_status, "%zu 首歌曲 · 索引已建立/重建", app->library.count);
+            lv_label_set_text_fmt(app->home_status, "%zu 首歌曲 · 索引已建立/重建", visible);
         else if (atomic_load(&app->library.db_removed))
             lv_label_set_text_fmt(app->home_status, "%zu 首歌曲 · %u 条旧索引已移除",
-                                  app->library.count, atomic_load(&app->library.db_removed));
+                                  visible, atomic_load(&app->library.db_removed));
         else
-            lv_label_set_text_fmt(app->home_status, "%zu 首歌曲", app->library.count);
+            lv_label_set_text_fmt(app->home_status, "%zu 首歌曲", visible);
         if (app->page == PAGE_LIST) {
             if (app->list_mode == LIST_SETTINGS) {
                 update_settings(app);
@@ -3577,17 +4602,15 @@ static void refresh_state(sonix_app_t *app)
         refresh_tags_and_schedule_cover(app, cur_path);
         snprintf(app->shown_track_path, sizeof(app->shown_track_path), "%s", cur_path);
         app->shown_track_seq = seq;
-        app->counted_current = false;
-        state_commit(app, SONIX_PERSIST_CFG | SONIX_PERSIST_QUEUE);
     }
 
     unsigned elapsed_ms = atomic_load(&app->audio.elapsed_ms);
-    if (has_cur && !app->counted_current && elapsed_ms >= PLAYCOUNT_MIN_MS &&
-        atomic_load(&app->audio.state) == MUSIC_PLAYING) {
-        sonix_state_inc_playcount(&app->state_cfg, cur_path);
-        state_commit(app, SONIX_PERSIST_COUNTS);
-        app->counted_current = true;
+    if (has_cur) cue_refresh_chapter(app,elapsed_ms);
+    else if (app->cue) {
+        free(app->cue); app->cue=NULL; app->cue_path[0]=0; app->cue_virtual=app->cue_full_view=false;
+        if (app->popup_kind==MENU_CUE_MARKS) popup_close(app,true);
     }
+    update_playback_accounting(app);
 
     uint32_t now = now_ms();
     if (app->page == PAGE_DETAILS && app->details_is_sysinfo &&
@@ -3629,6 +4652,7 @@ static void refresh_state(sonix_app_t *app)
             case MUSIC_BAD_FILE: status_text = "文件无法解码"; break;
             case MUSIC_NO_CARD: status_text = "未检测到声卡"; break;
             case MUSIC_PCM_ERROR: status_text = "音频输出失败"; break;
+            case MUSIC_AUDIO_BUSY: status_text = "音频设备被占用"; break;
             case MUSIC_SWITCHING: status_text = "正在切歌"; break;
             default: status_text = ""; break;
             }
@@ -3642,7 +4666,12 @@ static void refresh_state(sonix_app_t *app)
 
     unsigned elapsed = atomic_load(&app->audio.elapsed);
     unsigned duration = atomic_load(&app->audio.duration);
-    if (!app->seek_editing) {
+    unsigned display_ms=elapsed_ms+cue_view_offset(app);
+    if (app->cue_virtual && app->cue_full_view) {
+        elapsed=display_ms/1000u;
+        duration=(cue_view_duration(app,duration*1000u)+999u)/1000u;
+    }
+    {
         if (elapsed != app->shown_elapsed || duration != app->shown_duration) {
             char text[16];
             mmss(elapsed, text);
@@ -3656,13 +4685,13 @@ static void refresh_state(sonix_app_t *app)
             app->shown_elapsed = elapsed;
             app->shown_duration = duration;
         }
-        if (duration != 0 && (elapsed_ms / 100 != app->shown_elapsed_ms / 100 ||
+        if (duration != 0 && (display_ms / 100 != app->shown_elapsed_ms / 100 ||
                               app->shown_elapsed_ms == UINT_MAX)) {
-            uint64_t duration_ms = (uint64_t)duration * 1000;
-            unsigned value = elapsed_ms >= duration_ms ? 1000 :
-                             (unsigned)((uint64_t)elapsed_ms * 1000 / duration_ms);
+            uint64_t duration_ms = cue_view_duration(app,player_span_ms(app));
+            unsigned value = !duration_ms ? 0 : display_ms >= duration_ms ? 1000 :
+                             (unsigned)((uint64_t)display_ms * 1000 / duration_ms);
             lv_bar_set_value(app->player_progress, (int32_t)value, LV_ANIM_OFF);
-            app->shown_elapsed_ms = elapsed_ms;
+            app->shown_elapsed_ms = display_ms;
         } else if (!duration && app->shown_elapsed_ms != 0) {
             lv_bar_set_value(app->player_progress, 0, LV_ANIM_OFF);
             app->shown_elapsed_ms = 0;
@@ -3752,6 +4781,15 @@ void key_indicator_actions(sonix_app_t *app, hal_key_t key,
         }
         return;
     }
+    if (app->seek_editing && (app->ab_edit || app->recording_cursor_edit)) {
+        *short_action = key == HAL_KEY_1 ? "后移游标" : key == HAL_KEY_2 ? "前移游标" :
+                        key == HAL_KEY_3 ? "确认" : "取消";
+        if (key == HAL_KEY_1 || key == HAL_KEY_2) {
+            *long_action = "加速移动";
+            *hold_ms = EPASS_ADJUST_HOLD_MS;
+        }
+        return;
+    }
     if (app->exit_open || app->popup_kind != MENU_NONE) {
         if (key == HAL_KEY_1 || key == HAL_KEY_2) {
             *short_action = app->exit_open ? (key == HAL_KEY_1 ? "左侧选项" : "右侧选项")
@@ -3786,7 +4824,8 @@ void key_indicator_actions(sonix_app_t *app, hal_key_t key,
         } else {
             *short_action = key == HAL_KEY_1 ? "上一项" : "下一项";
             if (app->page == PAGE_PLAYER && !app->seek_editing) {
-                *long_action = key == HAL_KEY_1 ? "上一曲" : "下一曲";
+                *long_action = app->cue && app->cue_full_view ? (key == HAL_KEY_1 ? "上一分轨" : "下一分轨") :
+                                        (key == HAL_KEY_1 ? "上一曲" : "下一曲");
                 *hold_ms = 450;
             } else if (app->page == PAGE_LIST) {
                 *long_action = "快速翻找";
@@ -3806,7 +4845,7 @@ void key_indicator_actions(sonix_app_t *app, hal_key_t key,
             *long_action = "更多操作";
             *hold_ms = ENTER_HOLD_MS;
         } else if (app->page == PAGE_SEARCH) {
-            *long_action = "搜索操作";
+            *long_action = app->kbd_mode == KBD_MODE_SEARCH ? "搜索操作" : "保存歌单";
             *hold_ms = ENTER_HOLD_MS;
         } else if (app->page == PAGE_LIST && app->list_mode != LIST_CATEGORIES &&
                    app->list_mode != LIST_SETTINGS && app->list_mode != LIST_GUIDE &&
@@ -3840,6 +4879,15 @@ static void input(sonix_app_t *app)
 
     hal_input_event_t event;
     while (hal_input_next_event(&app->platform.input, &event)) {
+        if (!event.pressed && app->seek_release_key == (int)event.key+1) {
+            app->seek_release_key=0;
+            continue;
+        }
+        if (transient_visible()) {
+            if (event.pressed && !event.repeat)
+                transient_key(app, event.key);
+            continue;
+        }
         const char *short_action, *long_action;
         uint32_t hold_ms;
         key_indicator_actions(app, event.key, &short_action, &long_action, &hold_ms);
@@ -3894,7 +4942,7 @@ static void input(sonix_app_t *app)
                     if (result == EPASS_ADJUST_SHORT ||
                         (result == EPASS_ADJUST_LONG && !was_repeated))
                         apply_seek_step(app, dir, 0);
-                    if (result != EPASS_ADJUST_NONE && app->seek_dirty) {
+                    if (!app->ab_edit && !app->recording_cursor_edit && result != EPASS_ADJUST_NONE && app->seek_dirty) {
                         music_audio_seek(&app->audio, app->seek_preview_ms);
                         app->seek_dirty = false;
                     }
@@ -3903,7 +4951,8 @@ static void input(sonix_app_t *app)
             }
             if ((event.key == HAL_KEY_3 || event.key == HAL_KEY_4) &&
                 event.pressed && !event.repeat) {
-                exit_seek_editing(app, true);
+                app->seek_release_key=(int)event.key+1;
+                exit_seek_editing(app,event.key==HAL_KEY_3 || (!app->ab_edit && !app->recording_cursor_edit));
                 continue;
             }
             continue;
@@ -3954,7 +5003,8 @@ static void input(sonix_app_t *app)
                 if (app->player_skip_dir == dir && !app->player_skip_fired &&
                     (uint32_t)(t - app->player_skip_start_ms) >= 450u) {
                     app->player_skip_fired = true;
-                    if (dir < 0)
+                    if (app->cue && app->cue_full_view) cue_skip(app,dir);
+                    else if (dir < 0)
                         prev_cb(NULL);
                     else
                         next_cb(NULL);
@@ -3986,6 +5036,10 @@ static void input(sonix_app_t *app)
         epass_nav_handle_hal_event(&app->nav, &event);
         app->user_enter_dispatch = false;
     }
+    if (transient_visible()) {
+        transient_tick();
+        return;
+    }
     uint32_t cur_ms = now_ms();
     if (app->key4_down && app->key4_stage2_armed && !app->key4_quick_fired &&
         (uint32_t)(cur_ms - app->key4_down_ms) >= QUICK_HOLD_MS) {
@@ -3997,7 +5051,8 @@ static void input(sonix_app_t *app)
     if (app->player_skip_dir != 0 && !app->player_skip_fired) {
         if ((uint32_t)(cur_ms - app->player_skip_start_ms) >= 450u) {
             app->player_skip_fired = true;
-            if (app->player_skip_dir < 0)
+            if (app->cue && app->cue_full_view) cue_skip(app,app->player_skip_dir);
+            else if (app->player_skip_dir < 0)
                 prev_cb(NULL);
             else
                 next_cb(NULL);
@@ -4029,7 +5084,8 @@ static void input(sonix_app_t *app)
 static bool tick(void *user)
 {
     sonix_app_t *app = user;
-    if (stopping || app->exit_requested)
+    if (stopping || app->exit_requested ||
+        (app->session_available && !sonix_session_client_alive(&session)))
         return false;
     uint32_t t0 = now_ms();
     input(app);
@@ -4055,6 +5111,8 @@ static bool tick(void *user)
     }
     refresh_state(app);
     update_scan_modal(app);
+    if (app->ab_edit && !ab_same_track(app)) finish_ab_edit(app,false);
+    update_timeline(app);
     update_bench_status(app);
     if (app->toast_until && (int32_t)(now_ms() - app->toast_until) >= 0) {
         lv_obj_add_flag(app->toast, LV_OBJ_FLAG_HIDDEN);
@@ -4105,101 +5163,183 @@ static bool tick(void *user)
     return true;
 }
 
+bool sonix_foreground_ui_build(sonix_app_t *app)
+{
+    const char *font_path = resolve_font_path();
+    app->font_mini = lv_freetype_font_create(font_path,
+        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(app, 14),
+        LV_FREETYPE_FONT_STYLE_NORMAL);
+    app->font_small = lv_freetype_font_create(font_path,
+        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(app, 16),
+        LV_FREETYPE_FONT_STYLE_NORMAL);
+    app->font_body = lv_freetype_font_create(font_path,
+        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(app, 18),
+        LV_FREETYPE_FONT_STYLE_NORMAL);
+    app->font_large = lv_freetype_font_create(font_path,
+        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(app, 26),
+        LV_FREETYPE_FONT_STYLE_NORMAL);
+    if (!app->font_mini || !app->font_small || !app->font_body || !app->font_large)
+        return false;
+    app->cover_visible = app->state_cfg.cover_visible;
+    epass_nav_init(&app->nav, nav_back, app);
+    epass_nav_set_long_enter(&app->nav, ENTER_HOLD_MS, long_context, app);
+    epass_nav_set_long_back(&app->nav, BACK_HOLD_MS, long_back, app);
+    epass_volume_overlay_init(&app->volume, volume_get, volume_set, app);
+    epass_key_indicator_init(&app->key_indicator, app->font_body, app->font_small);
+    home_ui(app);
+    list_ui(app);
+    search_ui(app);
+    details_ui(app);
+    player_ui(app);
+    settings_ui(app);
+    popup_menu_ui(app);
+    scan_modal_ui(app);
+    exit_ui(app);
+    if (app->state_cfg.vis_mode != VIS_MODE_OFF)
+        apply_vis_mode(app, app->state_cfg.vis_mode);
+    if (app->state_cfg.lyrics_visible)
+        set_lyrics_overlay(app, true, false);
+    app->toast = label(lv_layer_top(), app->font_body, 0xffffff, sx(app, 20),
+                      sy(app, 330), sx(app, 320), sy(app, 45), "");
+    lv_obj_set_style_bg_color(app->toast, lv_color_hex(0x303030), 0);
+    lv_obj_set_style_bg_opa(app->toast, LV_OPA_90, 0);
+    lv_obj_set_style_text_align(app->toast, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_add_flag(app->toast, LV_OBJ_FLAG_HIDDEN);
+
+    return true;
+}
+
+void sonix_foreground_ui_release(sonix_app_t *app, bool hardware)
+{
+    transient_dispose();
+    cover_worker_stop(app);
+    lyrics_free(&app->lyrics);
+    sonix_vis_free(&app->vis);
+    sonix_cover_free(&app->cover);
+    sonix_cover_free(&app->ctx_cover);
+    music_index_list_close(&app->items);
+    free(app->queue_slots);
+    music_groups_close(&app->groups);
+    epass_volume_overlay_deinit(&app->volume);
+    epass_key_indicator_deinit(&app->key_indicator);
+    if (app->nav.group) epass_nav_deinit(&app->nav);
+    if (hardware) {
+        lv_display_set_user_data(app->platform.display, &app->platform);
+        iv_platform_destroy(&app->platform);
+    } else {
+        lv_display_delete(app->platform.display);
+        app->platform.display = NULL;
+    }
+    free_lyric_render_buffers(app);
+    free(app->partial_buf);
+    free(app->cue);
+    if (app->font_mini)
+        lv_freetype_font_delete(app->font_mini);
+    if (app->font_small)
+        lv_freetype_font_delete(app->font_small);
+    if (app->font_body)
+        lv_freetype_font_delete(app->font_body);
+    if (app->font_large)
+        lv_freetype_font_delete(app->font_large);
+    music_browser_close(&app->browser);
+    free(app->browser_dir);
+    music_library_close(&app->library);
+    lv_deinit();
+
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "--probe"))
         return music_audio_probe(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "--snapshot"))
         return snapshot(argv[2], argv[3]);
-    if (argc > 2)
-        return 2;
+    if (argc == 2 && !strcmp(argv[1], "--stop-background"))
+        return sonix_session_stop_background();
+    bool recording=argc==5 && !strcmp(argv[1],"--recordings");
+    if (argc>2 && !recording) return 2;
+    int role = recording ? SONIX_SESSION_DIRECT : sonix_session_start(&session);
+    if (role == SONIX_SESSION_CLIENT)
+        return 0;
     static sonix_app_t app;
+    app.session_available = role == SONIX_SESSION_SERVER;
+    app.recording_session=recording;
+    if (recording) snprintf(app.recording_return,sizeof app.recording_return,"%s",argv[4]);
     current_app = &app;
-    app.shown_track_seq = UINT_MAX;
-    app.shown_lib_ver = UINT_MAX;
-    app.shown_state = -1;
-    app.shown_mode = -1;
-    app.shown_elapsed = UINT_MAX;
-    app.shown_elapsed_ms = UINT_MAX;
-    app.shown_duration = UINT_MAX;
 
-    sonix_state_init(&app.state_cfg, "/sd/.sonix_music");
-    sonix_state_load(&app.state_cfg);
+    sonix_state_init(&app.state_cfg,recording ? "/tmp/passport-recording-session" : SONIX_DATA_DIR);
+    if (!recording) sonix_state_load(&app.state_cfg);
+    else {
+        long vol=strtol(argv[3],NULL,10);
+        app.state_cfg.volume=(unsigned)(vol<0 ? 0 : vol>100 ? 100 : vol);
+    }
     if (app.state_cfg.startup_vol_cap > 0 &&
         app.state_cfg.volume > app.state_cfg.startup_vol_cap) {
         app.state_cfg.volume = app.state_cfg.startup_vol_cap;
     }
-    cfg_writer_start(&app);
+    app.cover_visible = app.state_cfg.cover_visible;
+    app.lyrics_visible = app.state_cfg.lyrics_visible;
+    app.vis_mode = app.state_cfg.vis_mode;
+    if (!recording) cfg_writer_start(&app);
     music_audio_init(&app.audio, app.state_cfg.play_mode);
     app.audio.keep_pcm = true;
-    app.session_start_ms = now_ms();
+    app.playback_count_seq = UINT_MAX;
     atomic_store(&app.audio.volume, app.state_cfg.volume);
     atomic_store(&app.audio.force_16bit, app.state_cfg.force_16bit);
     atomic_store(&app.audio.rg_enabled, app.state_cfg.rg_enabled);
     atomic_store(&app.audio.vis_delay_ms, app.state_cfg.vis_delay_ms);
 
-    if (!iv_platform_init(&app.platform)) {
-        cfg_writer_stop(&app);
-        music_audio_destroy(&app.audio);
-        sonix_state_free(&app.state_cfg);
-        return 1;
-    }
-    setup_display(&app);
     signal(SIGINT, stop_signal);
     signal(SIGTERM, stop_signal);
+    bool resuming = false;
+foreground:
+    app.session_start_ms = now_ms();
+    app.shown_track_seq = UINT_MAX;
+    app.shown_lib_ver = UINT_MAX;
+    app.shown_state = -1;
+    app.shown_mode = -1;
+    app.playlist_pick_track = SIZE_MAX;
+    app.shown_elapsed = UINT_MAX;
+    app.shown_elapsed_ms = UINT_MAX;
+    app.shown_duration = UINT_MAX;
 
-    const char *font_path = resolve_font_path();
-    app.font_mini = lv_freetype_font_create(font_path,
-        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(&app, 14),
-        LV_FREETYPE_FONT_STYLE_NORMAL);
-    app.font_small = lv_freetype_font_create(font_path,
-        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(&app, 16),
-        LV_FREETYPE_FONT_STYLE_NORMAL);
-    app.font_body = lv_freetype_font_create(font_path,
-        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(&app, 18),
-        LV_FREETYPE_FONT_STYLE_NORMAL);
-    app.font_large = lv_freetype_font_create(font_path,
-        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)sy(&app, 26),
-        LV_FREETYPE_FONT_STYLE_NORMAL);
-    app.cover_visible = app.state_cfg.cover_visible;
-    epass_nav_init(&app.nav, nav_back, &app);
-    epass_nav_set_long_enter(&app.nav, ENTER_HOLD_MS, long_context, &app);
-    epass_nav_set_long_back(&app.nav, BACK_HOLD_MS, long_back, &app);
-    epass_volume_overlay_init(&app.volume, volume_get, volume_set, &app);
-    epass_key_indicator_init(&app.key_indicator, app.font_body, app.font_small);
-    home_ui(&app);
-    list_ui(&app);
-    search_ui(&app);
-    details_ui(&app);
-    player_ui(&app);
-    settings_ui(&app);
-    popup_menu_ui(&app);
-    scan_modal_ui(&app);
-    exit_ui(&app);
-    if (app.state_cfg.vis_mode != VIS_MODE_OFF)
-        apply_vis_mode(&app, app.state_cfg.vis_mode);
-    if (app.state_cfg.lyrics_visible)
-        set_lyrics_overlay(&app, true, false);
-    app.toast = label(lv_layer_top(), app.font_body, 0xffffff, sx(&app, 20),
-                      sy(&app, 330), sx(&app, 320), sy(&app, 45), "");
-    lv_obj_set_style_bg_color(app.toast, lv_color_hex(0x303030), 0);
-    lv_obj_set_style_bg_opa(app.toast, LV_OPA_90, 0);
-    lv_obj_set_style_text_align(app.toast, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_add_flag(app.toast, LV_OBJ_FLAG_HIDDEN);
+    if (!iv_platform_init(&app.platform))
+        goto finish;
+    atomic_store(&app.audio.vis_enabled, true);
+    setup_display(&app);
 
-    cover_worker_start(&app);
-    bool has_db = music_db_exists_populated("/sd/.sonix_music/library.sqlite");
-    music_library_begin_async_ex(&app.library, "/sd/music", !has_db);
-    lv_label_set_text(app.home_status, !has_db ? "首次扫描曲库..." : "正在检查曲库...");
+    if (!sonix_foreground_ui_build(&app)) {
+        sonix_foreground_ui_release(&app, true);
+        goto finish;
+    }
+    if (!recording) cover_worker_start(&app);
+    if (recording) {
+        if (!music_library_open_recordings(&app.library,"/sd/recordings")) app.exit_requested=true;
+        else {
+            music_index_list_t list={0};
+            ssize_t index=music_library_find_path(&app.library,argv[2]);
+            if (index>=0 && music_filter_all(&app.library,&list) && list.count) {
+                size_t pos=0;while (pos<list.count && list.indices[pos]!=(size_t)index) ++pos;
+                if (pos<list.count) start_from_indices(&app,&list,pos,0);
+                else app.exit_requested=true;
+            } else app.exit_requested=true;
+            music_index_list_close(&list);
+            if (!app.audio.active) app.exit_requested=true;
+        }
+    } else {
+    lv_label_set_text(app.home_status, "准备曲库...");
     show_page(&app, PAGE_HOME);
-    if (!has_db)
-        open_scan_modal(&app, true);
+    lv_refr_now(app.platform.display);
+    bool has_db = music_db_exists_populated(SONIX_DATA_DIR "/library.sqlite");
 
     const char *initial = argc == 2 ? argv[1] : NULL;
-    if (!app.scan_blocking && initial && initial[0]) {
+    if (resuming) {
+        app.player_return = PAGE_HOME;
+        show_page(&app, PAGE_PLAYER);
+    } else if (has_db && initial && initial[0]) {
         char *single[1] = {(char *)initial};
         start_track_paths(&app, single, 1, 0, 0);
-    } else if (!app.scan_blocking && app.state_cfg.resume_mode != SONIX_RESUME_OFF) {
+    } else if (has_db && app.state_cfg.resume_mode != SONIX_RESUME_OFF) {
         char **qpaths = NULL;
         size_t qcount = sonix_state_load_queue(&app.state_cfg, &qpaths);
         if (qcount > 0 && qpaths) {
@@ -4207,7 +5347,8 @@ int main(int argc, char **argv)
             unsigned target_idx = 0;
             bool matched_last = false;
             for (size_t i = 0; i < qcount; ++i) {
-                if (qpaths[i] && access(qpaths[i], F_OK) == 0) {
+                char media[1024];
+                if (qpaths[i] && epass_cue_ref_media(qpaths[i],media,sizeof media) && access(media,F_OK)==0) {
                     if (app.state_cfg.last_track[0] &&
                         !strcmp(qpaths[i], app.state_cfg.last_track)) {
                         target_idx = (unsigned)valid_count;
@@ -4237,45 +5378,76 @@ int main(int argc, char **argv)
         }
     }
 
+    lv_label_set_text(app.home_status, has_db ? "正在检查曲库..." : "首次扫描曲库...");
+    if (!resuming) {
+        open_scan_modal(&app, !has_db);
+        app.scan_modal_startup = true;
+        if (has_db)
+            lv_label_set_text(app.scan_title_lbl, "快速扫描曲库");
+        lv_refr_now(app.platform.display);
+    }
+    if (!music_library_begin_async_ex(&app.library, "/sd/music", !has_db)) {
+        close_scan_modal(&app);
+        notify("无法启动曲库扫描");
+    }
+
+    }
     hal_input_event_t stale;
     while (hal_input_next_event(&app.platform.input, &stale)) {}
     hal_run(tick, &app);
-
+    transient_dispose();
     if (app.bench_active) {
         atomic_store(&app.bench_cancel, true);
         pthread_join(app.bench_thread, NULL);
         app.bench_active = false;
     }
     state_commit(&app, SONIX_PERSIST_CFG | SONIX_PERSIST_QUEUE);
-    cfg_writer_stop(&app);
     cover_worker_stop(&app);
+    bool background = app.background_requested && !stopping &&
+                      atomic_load(&app.audio.running);
+    if (!background && !recording)
+        write_profile(&app);
+    atomic_store(&app.audio.vis_enabled, false);
+    sonix_foreground_ui_release(&app, true);
+
+    if (background) {
+        /* Keep only playback, persistent state, sleep timer and session endpoints.
+         * No display/input, cover decoder, library scan or LVGL timers survive. */
+        memset(&app.platform, 0, sizeof(app) - offsetof(sonix_app_t, platform));
+        sonix_session_detach(&session);
+        uint32_t last_save = now_ms();
+        while (!stopping && atomic_load(&app.audio.running)) {
+            update_playback_accounting(&app);
+            uint32_t now = now_ms();
+            if (sonix_sleep_timer_expired(&app.sleep_timer, now)) {
+                sonix_sleep_timer_clear(&app.sleep_timer);
+                break;
+            }
+            if (now - last_save >= 15000u) {
+                state_commit(&app, SONIX_PERSIST_CFG);
+                last_save = now;
+            }
+            int request = sonix_session_poll(&session, 200);
+            if (request < 0)
+                break;
+            if (request > 0) {
+                resuming = true;
+                goto foreground;
+            }
+        }
+        update_playback_accounting(&app);
+    }
+finish:
+    state_commit(&app, SONIX_PERSIST_CFG | SONIX_PERSIST_QUEUE);
+    cfg_writer_stop(&app);
+    unsigned return_volume = atomic_load(&app.audio.volume);
     music_audio_destroy(&app.audio);
-    write_profile(&app);
-    lyrics_free(&app.lyrics);
-    sonix_vis_free(&app.vis);
-    sonix_cover_free(&app.cover);
-    sonix_cover_free(&app.ctx_cover);
-    music_index_list_close(&app.items);
-    free(app.queue_slots);
-    music_groups_close(&app.groups);
-    epass_volume_overlay_deinit(&app.volume);
-    epass_key_indicator_deinit(&app.key_indicator);
-    epass_nav_deinit(&app.nav);
-    lv_display_set_user_data(app.platform.display, &app.platform);
-    iv_platform_destroy(&app.platform);
-    free_lyric_render_buffers(&app);
-    free(app.partial_buf);
-    if (app.font_mini)
-        lv_freetype_font_delete(app.font_mini);
-    if (app.font_small)
-        lv_freetype_font_delete(app.font_small);
-    if (app.font_body)
-        lv_freetype_font_delete(app.font_body);
-    if (app.font_large)
-        lv_freetype_font_delete(app.font_large);
-    music_browser_close(&app.browser);
-    free(app.browser_dir);
-    music_library_close(&app.library);
+    sonix_session_close(&session);
+    unsigned final_volume=return_volume;
     sonix_state_free(&app.state_cfg);
+    if (recording && !stopping && app.recording_return[0]) {
+        char value[8];snprintf(value,sizeof value,"%u",final_volume>100 ? 100 : final_volume);
+        execl(app.recording_return,app.recording_return,"--library",value,(char *)NULL);
+    }
     return 0;
 }

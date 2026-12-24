@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "library_db.h"
+#include "epass_cue.h"
 #include "sqlite3.h"
 
 #include <errno.h>
@@ -254,8 +255,20 @@ bool music_db_track(music_db_t *db, const char *path, sonix_tags_t *tags)
 bool music_db_track_ex(music_db_t *db, const char *path, sonix_tags_t *tags, bool force_refresh)
 {
     struct stat st;
-    if (!path || !tags || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
-        return false;
+    char cue_path[1024], media[1024];
+    unsigned cue_number;
+    bool virtual_track=epass_cue_ref_id(path,cue_path,sizeof cue_path,&cue_number);
+    if (!path || !tags || !epass_cue_ref_media(path,media,sizeof media) ||
+        stat(media,&st)!=0 || !S_ISREG(st.st_mode)) return false;
+    if (virtual_track) {
+        struct stat cs;
+        if (stat(cue_path,&cs)!=0 || !S_ISREG(cs.st_mode)) return false;
+        /* The CUE metadata owns title/artist and segment boundaries. */
+        if (cs.st_mtim.tv_sec > st.st_mtim.tv_sec ||
+            (cs.st_mtim.tv_sec==st.st_mtim.tv_sec && cs.st_mtim.tv_nsec>st.st_mtim.tv_nsec))
+            st.st_mtim=cs.st_mtim;
+        st.st_size ^= cs.st_size;
+    }
     if (!db) {
         sonix_tags_read(path, tags);
         return true;

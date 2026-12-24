@@ -58,7 +58,8 @@ static void *cover_worker_fn(void *arg)
         }
 
         sonix_cover_t decoded = {0};
-        bool ok = path[0] ? sonix_cover_load(path, target_px, &decoded) : false;
+        char media[1024];
+        bool ok = epass_cue_ref_media(path,media,sizeof media) && *media && sonix_cover_load(media,target_px,&decoded);
         if (is_ctx)
             ctx_done_seq = seq;
         else
@@ -257,7 +258,7 @@ static void sync_cfg_from_runtime(sonix_app_t *app)
 
 void state_commit(sonix_app_t *app, unsigned flags)
 {
-    if (!app || !flags)
+    if (!app || !flags || app->recording_session)
         return;
     if (flags & (SONIX_PERSIST_CFG | SONIX_PERSIST_QUEUE))
         sync_cfg_from_runtime(app);

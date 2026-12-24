@@ -1,5 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "library.h"
+#include "epass_cue.h"
+#include "epass_storage.h"
+#include "epass_catalog.h"
+#include "sonix_paths.h"
+#include "epass_browse_tags.h"
 #include "library_db.h"
 #include "search_key.h"
 
@@ -108,74 +113,162 @@ static char *join_path(const char *directory, const char *name)
     return path;
 }
 
-static bool scan_dir(scan_acc_t *acc, int fd, const char *path, unsigned depth)
+static bool scan_acc_add(scan_acc_t *acc, char *path)
 {
-    DIR *dir = fdopendir(fd);
-    if (!dir) {
-        close(fd);
+    if (acc->count >= MAX_TRACKS) {
+        acc->truncated = true;
+        free(path);
+        return true;
+    }
+    if (acc->count == acc->cap) {
+        size_t next = acc->cap ? acc->cap * 2 : 32;
+        if (next > MAX_TRACKS)
+            next = MAX_TRACKS;
+        char **tracks = realloc(acc->tracks, next * sizeof *tracks);
+        if (!tracks) {
+            free(path);
+            return false;
+        }
+        acc->tracks = tracks;
+        acc->cap = next;
+    }
+    acc->tracks[acc->count++] = path;
+    return true;
+}
+
+/* CUE sheets are still expanded by the music module; only the recursive
+ * directory walk and candidate filtering now come from epass_catalog. */
+static bool scan_cue(scan_acc_t *acc, const char *cue_path)
+{
+    epass_cue_t *cue = malloc(sizeof *cue);
+    if (!cue)
+        return false;
+    if (!epass_cue_read(cue_path, cue)) {
+        free(cue);
+        return true;
+    }
+    const char *slash = strrchr(cue_path, '/');
+    size_t prefix = slash ? (size_t)(slash - cue_path + 1) : 0;
+    bool ok = true;
+    for (size_t i = 0; ok && i < cue->count; ++i) {
+        const epass_cue_track_t *track = &cue->tracks[i];
+        if (!supported_name(track->file))
+            continue;
+        char physical[2048];
+        struct stat st;
+        int pn = snprintf(physical, sizeof physical, "%.*s%s", (int)prefix, cue_path,
+                          track->file);
+        if (pn <= 0 || (size_t)pn >= sizeof physical || lstat(physical, &st) ||
+            !S_ISREG(st.st_mode))
+            continue;
+        if (acc->count >= MAX_TRACKS) {
+            acc->truncated = true;
+            break;
+        }
+        size_t len = strlen(cue_path) + 4;
+        char *ref = malloc(len);
+        if (!ref) {
+            ok = false;
+            break;
+        }
+        snprintf(ref, len, "%s/%02u", cue_path, track->number);
+        ok = scan_acc_add(acc, ref);
+    }
+    free(cue);
+    return ok;
+}
+
+static bool catalog_candidate(const char *name, void *user)
+{
+    (void)user;
+    const char *ext = strrchr(name, '.');
+    return ext && (!strcasecmp(ext, ".cue") || supported_name(name));
+}
+
+static bool catalog_aborted(void *user)
+{
+    scan_acc_t *acc = user;
+    return acc->abort && atomic_load(acc->abort);
+}
+
+static void catalog_found(void *user, size_t count, const char *relpath)
+{
+    scan_acc_t *acc = user;
+    if (!acc->progress_lib || (count != 1u && (count % 16u) != 0u))
+        return;
+    char msg[88];
+    snprintf(msg, sizeof(msg), "[1/4] 发现(%zu): %.48s", count, music_basename(relpath));
+    lib_report_progress(acc->progress_lib, LIB_STAGE_SCAN_DIR, (unsigned)count, 0u, msg);
+}
+
+/* Shared catalog scan -> CUE expansion/audio path list for the SQLite tag
+ * index. Ordering, cancellation, depth limits and hidden/symlink skipping
+ * follow epass_catalog. */
+static bool scan_tree(scan_acc_t *acc, const char *directory)
+{
+    epass_catalog_scan_options_t opts = {
+        .max_depth = MAX_DEPTH,
+        .max_entries = MAX_TRACKS,
+        .accept = catalog_candidate,
+        .aborted = catalog_aborted,
+        .abort_user = acc,
+        .found = catalog_found,
+        .found_user = acc,
+    };
+    epass_catalog_t catalog;
+    epass_catalog_init(&catalog);
+    if (!epass_catalog_scan(&catalog, directory, &opts)) {
+        epass_catalog_clear(&catalog);
         return false;
     }
     bool okay = true;
-    struct dirent *entry;
-    while ((entry = readdir(dir))) {
+    for (size_t i = 0; okay && i < catalog.count; ++i) {
         if (acc->abort && atomic_load(acc->abort))
             break;
-        if (entry->d_name[0] == '.')
-            continue;
-        struct stat info;
-        if (fstatat(dirfd(dir), entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0)
-            continue;
-        if (S_ISDIR(info.st_mode)) {
-            if (depth >= MAX_DEPTH) {
-                acc->truncated = true;
-                continue;
-            }
-            int child = openat(dirfd(dir), entry->d_name,
-                               O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-            if (child < 0)
-                continue;
-            char *child_path = join_path(path, entry->d_name);
-            if (!child_path) {
-                close(child);
-                okay = false;
-                break;
-            }
-            okay = scan_dir(acc, child, child_path, depth + 1);
-            free(child_path);
-            if (!okay)
-                break;
-        } else if (S_ISREG(info.st_mode) && supported_name(entry->d_name)) {
-            if (acc->count >= MAX_TRACKS) {
-                acc->truncated = true;
-                continue;
-            }
-            if (acc->count == acc->cap) {
-                size_t next = acc->cap ? acc->cap * 2 : 32;
-                char **tracks = realloc(acc->tracks, next * sizeof(*tracks));
-                if (!tracks) {
-                    okay = false;
-                    break;
-                }
-                acc->tracks = tracks;
-                acc->cap = next;
-            }
-            char *track = join_path(path, entry->d_name);
-            if (!track) {
-                okay = false;
-                break;
-            }
-            acc->tracks[acc->count++] = track;
-            if (acc->progress_lib && (acc->count == 1u || (acc->count % 16u) == 0u)) {
-                char msg[88];
-                snprintf(msg, sizeof(msg), "[1/4] 发现(%zu): %.48s",
-                         acc->count, entry->d_name);
-                lib_report_progress(acc->progress_lib, LIB_STAGE_SCAN_DIR,
-                                    (unsigned)acc->count, 0u, msg);
-            }
+        char *full = join_path(directory, catalog.entries[i].relpath);
+        if (!full) {
+            okay = false;
+            break;
+        }
+        const char *ext = strrchr(full, '.');
+        if (ext && !strcasecmp(ext, ".cue")) {
+            okay = scan_cue(acc, full);
+            free(full);
+        } else {
+            okay = scan_acc_add(acc, full);
         }
     }
-    closedir(dir);
+    if (catalog.truncated)
+        acc->truncated = true;
+    epass_catalog_clear(&catalog);
     return okay;
+}
+
+/* Sorted track array includes physical files and stable CUE IDs. Mark the
+ * physical source once per cue, without parsing the same sheet per list row. */
+static void mark_cue_sources(char **tracks,size_t count,sonix_tags_t *tags)
+{
+    if (!tracks || !tags) return;
+    char previous[1024]="";
+    epass_cue_t *cue=NULL;
+    for (size_t i=0;i<count;i++) {
+        char name[1024];unsigned number;
+        if (!epass_cue_ref_id(tracks[i],name,sizeof name,&number) || !strcmp(name,previous)) continue;
+        strcpy(previous,name);
+        if (!cue) cue=malloc(sizeof *cue);
+        if (!cue || !epass_cue_read(name,cue)) continue;
+        const char *slash=strrchr(name,'/');
+        size_t prefix=slash ? (size_t)(slash-name+1) : 0;
+        for (size_t j=0;j<cue->count;j++) {
+            char physical[1024];
+            int n=snprintf(physical,sizeof physical,"%.*s%s",(int)prefix,name,cue->tracks[j].file);
+            if (n<=0 || (size_t)n>=sizeof physical) continue;
+            const char *key=physical;
+            char **found=bsearch(&key,tracks,count,sizeof tracks[0],track_order);
+            if (found) tags[found-tracks].cue_whole=true;
+        }
+    }
+    free(cue);
 }
 
 static void ensure_mu(music_library_t *library)
@@ -226,20 +319,42 @@ static void compile_track_scopes(sonix_dicts_t *dicts, const char *path,
     out[MUSIC_SEARCH_GENRE] = sonix_search_compile(dicts, tags->genre);
 }
 
+static bool recording_name(const char *name)
+{
+    const char *ext=strrchr(name,'.');
+    return ext && !strcasecmp(ext,".wav");
+}
+
+bool music_library_open_recordings(music_library_t *library,const char *directory)
+{
+    epass_files_t files={0};
+    memset(library,0,sizeof *library);
+    if (!epass_files_scan(&files,directory,recording_name)) return false;
+    ensure_mu(library);
+    library->root=strdup(directory);
+    library->tracks=calloc(files.count ? files.count : 1,sizeof *library->tracks);
+    library->tags=calloc(files.count ? files.count : 1,sizeof *library->tags);
+    bool ok=library->root && library->tracks && library->tags;
+    for (size_t i=0;ok && i<files.count;i++) {
+        char *path=join_path(directory,files.names[i]);
+        if (!path) {ok=false;break;}
+        library->tracks[library->count++]=path;
+    }
+    epass_files_clear(&files);
+    if (!ok) {music_library_close(library);return false;}
+    atomic_store(&library->version,1);
+    return true;
+}
+
 bool music_library_open(music_library_t *library, const char *directory, const char *initial)
 {
     memset(library, 0, sizeof(*library));
     ensure_mu(library);
-    int fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
-        return false;
     library->root = strdup(directory);
-    if (!library->root) {
-        close(fd);
+    if (!library->root)
         return false;
-    }
     scan_acc_t acc = {0};
-    if (!scan_dir(&acc, fd, directory, 0)) {
+    if (!scan_tree(&acc, directory)) {
         for (size_t i = 0; i < acc.count; ++i)
             free(acc.tracks[i]);
         free(acc.tracks);
@@ -258,6 +373,7 @@ bool music_library_open(music_library_t *library, const char *directory, const c
     }
     for (size_t i = 0; i < acc.count; ++i)
         sonix_tags_read(acc.tracks[i], &tags[i]);
+    mark_cue_sources(acc.tracks,acc.count,tags);
 
     sonix_dicts_t dicts;
     sonix_dicts_open(&dicts);
@@ -296,9 +412,9 @@ static void free_track_arrays(char **tracks, sonix_tags_t *tags, char **search_k
     free(tags);
 }
 
-static const char sonix_db_dir[] = "/sd/.sonix_music";
-static const char sonix_db_path[] = "/sd/.sonix_music/library.sqlite";
-static const char sonix_db_tmp_path[] = "/sd/.sonix_music/library.sqlite.scan_tmp";
+static const char sonix_db_dir[] = SONIX_DATA_DIR;
+static const char sonix_db_path[] = SONIX_DATA_DIR "/library.sqlite";
+static const char sonix_db_tmp_path[] = SONIX_DATA_DIR "/library.sqlite.scan_tmp";
 
 static void sync_db_dir(void)
 {
@@ -313,16 +429,15 @@ static void *async_scan_worker(void *arg)
 {
     music_library_t *library = arg;
     bool force = library->force_rescan;
-    /* SD traversal and tag reads are background work. Keep navigation
-     * responsive while a large card is being indexed. */
-    setpriority(PRIO_PROCESS, 0, force ? 4 : 10);
+    /* The progress modal limits UI work. Keep scanning below the UI and
+     * real-time audio workers, but avoid starving incremental checks. */
+    setpriority(PRIO_PROCESS, 0, force ? 1 : 2);
     lib_report_progress(library, LIB_STAGE_SCAN_DIR, 0u, 0u,
                         force ? "[1/4] 开始扫描音乐目录..." : "[1/4] 增量检查曲库目录...");
 
-    int fd = open(library->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd >= 0) {
+    {
         scan_acc_t acc = {.abort = &library->abort_scan, .progress_lib = library};
-        bool scanned = scan_dir(&acc, fd, library->root, 0);
+        bool scanned = scan_tree(&acc, library->root);
         bool dir_aborted = atomic_load(&library->abort_scan);
         if (scanned && !dir_aborted) {
             if (acc.count > 1)
@@ -330,6 +445,7 @@ static void *async_scan_worker(void *arg)
             sonix_tags_t *tags = acc.count ? calloc(acc.count, sizeof(*tags)) : NULL;
             char **search_keys = acc.count ? calloc(acc.count * MUSIC_SEARCH_SCOPES, sizeof(*search_keys)) : NULL;
             if (!acc.count || (tags && search_keys)) {
+                mark_cue_sources(acc.tracks,acc.count,tags);
                 bool atomic_db = force;
                 bool swap_later = true;
                 lock_lib(library);
@@ -382,7 +498,8 @@ static void *async_scan_worker(void *arg)
                     sonix_tags_t tmp;
                     if (!music_db_track_ex(db_ok ? db : NULL, acc.tracks[i], &tmp, force)) {
                         struct stat current;
-                        if (stat(acc.tracks[i], &current) == 0) {
+                        char media[1024];
+                        if (epass_cue_ref_media(acc.tracks[i],media,sizeof media) && stat(media, &current) == 0) {
                             sonix_tags_read(acc.tracks[i], &tmp);
                             db_ok = false;
                         } else {
@@ -390,6 +507,7 @@ static void *async_scan_worker(void *arg)
                             atomic_fetch_add(&library->db_removed, 1);
                         }
                     }
+                    tmp.cue_whole=tags[i].cue_whole;
                     char *compiled[MUSIC_SEARCH_SCOPES] = {0};
                     if (force || !(db_ok && music_db_search_get(db, acc.tracks[i], dicts.sig, compiled))) {
                         compile_track_scopes(&dicts, acc.tracks[i], &tmp, compiled);
@@ -497,12 +615,6 @@ static void *async_scan_worker(void *arg)
             else
                 lib_report_progress(library, LIB_STAGE_DONE, 0u, 0u, "[4/4] 扫描目录失败");
         }
-    } else {
-        int open_error = errno;
-        char msg[88];
-        snprintf(msg, sizeof(msg), "无法读取音乐目录 %.48s (errno %d)",
-                 library->root, open_error);
-        lib_report_progress(library, LIB_STAGE_DONE, 0u, 0u, msg);
     }
     atomic_store(&library->scanning, false);
     atomic_store(&library->indexing, false);
@@ -646,6 +758,7 @@ static int browser_order(const void *a, const void *b)
     const music_browser_entry_t *right = b;
     if (left->is_dir != right->is_dir)
         return left->is_dir ? -1 : 1;
+    if(left->whole_cue!=right->whole_cue) return left->whole_cue ? -1 : 1;
     int order = strcasecmp(left->name, right->name);
     return order ? order : strcmp(left->name, right->name);
 }
@@ -670,8 +783,32 @@ static bool browser_add(music_browser_t *browser, size_t *capacity,
     char *copy = strndup(name, length);
     if (!copy)
         return false;
-    browser->entries[browser->count++] = (music_browser_entry_t){copy, is_dir, track_index};
+    browser->entries[browser->count++] = (music_browser_entry_t){.name=copy,.is_dir=is_dir,.track_index=track_index};
     return true;
+}
+
+static bool cue_whole_path(const char *directory,char *file,size_t cap)
+{
+    const char *ext=strrchr(directory,'.');
+    if (!ext || strcasecmp(ext,".cue")) return false;
+    epass_cue_t *cue=malloc(sizeof *cue);
+    if (!cue) return false;
+    bool valid=epass_cue_read(directory,cue);
+    for (size_t i=1;valid && i<cue->count;i++)
+        if (strcmp(cue->tracks[i].file,cue->tracks[0].file)) valid=false;
+    if (valid) {
+        const char *slash=strrchr(directory,'/');
+        size_t n=slash ? (size_t)(slash-directory+1) : 0;
+        int len=snprintf(file,cap,"%.*s%s",(int)n,directory,cue->tracks[0].file);
+        valid=len>0 && (size_t)len<cap;
+    }
+    free(cue);return valid;
+}
+
+ssize_t music_cue_whole_index(music_library_t *library,const char *directory)
+{
+    char file[1024];
+    return cue_whole_path(directory,file,sizeof file) ? music_library_find_path(library,file) : -1;
 }
 
 bool music_browser_open(music_library_t *library, const char *directory,
@@ -685,8 +822,19 @@ bool music_browser_open(music_library_t *library, const char *directory,
         return false;
     size_t dir_len = strlen(directory);
     size_t capacity = 0;
+    char physical[1024];
+    bool have_whole=cue_whole_path(directory,physical,sizeof physical);
     lock_lib(library);
+    ssize_t whole=-1;
+    if (have_whole)
+        for (size_t i=0;i<library->count;i++)
+            if (!strcmp(library->tracks[i],physical)) {whole=(ssize_t)i;break;}
     bool ok = true;
+    if (whole>=0 && (size_t)whole<library->count) {
+        const char *title="整轨播放";
+        ok=browser_add(browser,&capacity,title,strlen(title),false,(size_t)whole);
+        if (ok) browser->entries[browser->count-1].whole_cue=true;
+    }
     for (size_t i = 0; i < library->count; ++i) {
         const char *track = library->tracks[i];
         if (strncmp(track, directory, dir_len) || track[dir_len] != '/')
@@ -699,6 +847,8 @@ bool music_browser_open(music_library_t *library, const char *directory,
             ok = false;
             break;
         }
+        if (slash && epass_browse_is_cue_name(browser->entries[browser->count - 1].name))
+            browser->entries[browser->count - 1].cue_group = true;
     }
     unlock_lib(library);
     if (!ok) {
@@ -709,6 +859,8 @@ bool music_browser_open(music_library_t *library, const char *directory,
         qsort(browser->entries, browser->count, sizeof(*browser->entries), browser_order);
     return true;
 }
+
+
 
 static void group_label_for_track(const sonix_tags_t *tags, music_group_kind_t kind,
                                   char *out, size_t size)
@@ -730,6 +882,7 @@ static void group_label_for_track(const sonix_tags_t *tags, music_group_kind_t k
     case MUSIC_GROUP_GENRE:
         snprintf(out, size, "%s", tags && tags->genre[0] ? tags->genre : "未知流派");
         break;
+    case MUSIC_GROUP_PLAYLIST: *out = 0; break;
     case MUSIC_GROUP_YEAR:
         if (tags && tags->year > 0)
             snprintf(out, size, "%d", tags->year);
@@ -738,6 +891,8 @@ static void group_label_for_track(const sonix_tags_t *tags, music_group_kind_t k
         break;
     }
 }
+
+#include "playlist.inc"
 
 static int group_order(const void *a, const void *b)
 {
@@ -755,9 +910,12 @@ bool music_groups_build(music_library_t *library, music_group_kind_t kind,
                         music_group_list_t *out)
 {
     memset(out, 0, sizeof(*out));
+    if (kind == MUSIC_GROUP_PLAYLIST)
+        return playlist_scan(library->root, out);
     size_t cap = 0;
     lock_lib(library);
     for (size_t i = 0; i < library->count; ++i) {
+        if ((library->tags && library->tags[i].cue_whole)) continue;
         char label[128];
         const sonix_tags_t *t = library->tags ? &library->tags[i] : NULL;
         group_label_for_track(t, kind, label, sizeof(label));
@@ -872,8 +1030,7 @@ bool music_filter_all(music_library_t *library, music_index_list_t *out)
             return false;
         }
         for (size_t i = 0; i < library->count; ++i)
-            out->indices[i] = i;
-        out->count = library->count;
+            if (!(library->tags && library->tags[i].cue_whole)) out->indices[out->count++]=i;
     }
     unlock_lib(library);
     return true;
@@ -896,6 +1053,7 @@ bool music_filter_folder(music_library_t *library, const char *dir_prefix, music
             return false;
         }
         for (size_t i = 0; i < library->count; ++i) {
+            if (library->tags && library->tags[i].cue_whole) continue;
             const char *p = library->tracks[i];
             if (strncmp(p, dir_prefix, dlen) == 0 &&
                 (p[dlen] == '/' || (dlen == 1 && dir_prefix[0] == '/'))) {
@@ -913,9 +1071,12 @@ bool music_filter_group(music_library_t *library, music_group_kind_t kind,
     memset(out, 0, sizeof(*out));
     if (!group_name)
         return false;
+    if (kind == MUSIC_GROUP_PLAYLIST)
+        return playlist_read(library, group_name, out);
     size_t cap = 0;
     lock_lib(library);
     for (size_t i = 0; i < library->count; ++i) {
+        if ((library->tags && library->tags[i].cue_whole)) continue;
         char label[128];
         const sonix_tags_t *t = library->tags ? &library->tags[i] : NULL;
         group_label_for_track(t, kind, label, sizeof(label));
@@ -1007,6 +1168,7 @@ bool music_filter_search_scope(music_library_t *library, const char *query,
     bool ok = true;
     lock_lib(library);
     for (size_t i = 0; i < library->count; ++i) {
+        if (library->tags && library->tags[i].cue_whole) continue;
         int score = search_score_track(library, i, lowered, scope);
         if (score > 0) {
             int b = score >= 3 ? 0 : (score == 2 ? 1 : 2);

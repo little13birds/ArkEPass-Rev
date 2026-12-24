@@ -1,0 +1,3 @@
+URL: https://github.com/github/cmark-gfm
+commit: 27d942c8b0a62d192f616e5bf3578f4b6a89e180
+date: Mon Sep 28 15:25:04 2026 +0100

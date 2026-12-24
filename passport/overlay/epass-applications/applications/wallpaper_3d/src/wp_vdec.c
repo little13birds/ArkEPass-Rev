@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -312,7 +313,7 @@ void wp_vdec_destroy(wp_vdec_t *v)
     free(v);
 }
 
-int wp_vdec_open(wp_vdec_t *v, const char *mp4_path, int initial_angle)
+int wp_vdec_open(wp_vdec_t *v, const char *mp4_path, int initial_angle, unsigned expected_frames)
 {
     char video_path[32], media_path[32];
     const struct h264_sps *sps = NULL;
@@ -326,9 +327,14 @@ int wp_vdec_open(wp_vdec_t *v, const char *mp4_path, int initial_angle)
     v->session_gen++;
     v->session_open = true;
 
-    if (v->demux.codec != MP4_CODEC_H264 || v->demux.samples_count == 0) {
+    if (v->demux.codec != MP4_CODEC_H264 || v->demux.samples_count == 0 || v->demux.samples_count > INT_MAX) {
         log_error("wp_vdec: unsupported stream");
         goto err;
+    }
+    if (expected_frames) {
+        if (v->demux.samples_count != expected_frames) goto err;
+        for (unsigned i = 0; i < expected_frames; ++i)
+            if (!v->demux.samples[i].sync) goto err;
     }
     if (v->demux.max_sample_size > WP_VDEC_OUTPUT_BUF_SIZE) {
         log_error("wp_vdec: frame size %u > %u", v->demux.max_sample_size, WP_VDEC_OUTPUT_BUF_SIZE);

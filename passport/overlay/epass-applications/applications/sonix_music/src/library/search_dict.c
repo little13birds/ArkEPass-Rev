@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "search_dict.h"
+#include "sonix_paths.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -169,7 +170,7 @@ static bool try_open_candidates(sonix_dict_t *dict, const char *filename)
             return true;
     }
     static const char *const dirs[] = {
-        "/sd/.sonix_music/dict",
+        SONIX_DATA_DIR "/dict",
         "/app/sonix_music-v7/dict",
     };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {

@@ -44,7 +44,7 @@ if [[ $# == 3 ]]; then
     if [[ $3 == --with-apps ]]; then
         source=$apps
         build="$dest/apps-arm"
-        targets+=(wallpaper_3d sonix_music video_player recorder)
+        targets+=(wallpaper_3d sonix_music video_player recorder ebook_reader emulator)
         suffix="-apps"
         drm_app_build="$stock/build/epass_drm_app-da86dacbb492e3df4c5e10d601cf140d8cf622a9"
     fi
@@ -53,9 +53,17 @@ if [[ $# == 3 ]]; then
         -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
     "$cmake" --build "$build" --target "${targets[@]}" -j"${JOBS:-24}"
     if [[ $3 == --with-apps && -d "$drm_app_build" ]]; then
+        dynamic_patch="$root/firmware/prts-wallpaper-dynamic.patch"
+        # The dynamic extension touches fields introduced by assets_patch.
+        # Restore its predecessor before the existing patch-presence checks.
+        if patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$dynamic_patch" >/dev/null 2>&1; then
+            patch --silent -R -p1 -d "$drm_app_build" <"$dynamic_patch"
+        fi
         grid_patch="$root/firmware/prts-wallpaper-grid.patch"
         grid_ui_patch="$root/firmware/prts-wallpaper-grid-ui.patch"
-        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$grid_ui_patch" >/dev/null 2>&1; then
+        assets_patch="$root/firmware/prts-wallpaper-assets.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$assets_patch" >/dev/null 2>&1 &&
+           ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$grid_ui_patch" >/dev/null 2>&1; then
             if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$grid_patch" >/dev/null 2>&1; then
                 launcher_patch="$root/firmware/prts-wallpaper-audio.patch"
                 if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$launcher_patch" >/dev/null 2>&1; then
@@ -68,14 +76,49 @@ if [[ $# == 3 ]]; then
             patch --dry-run -p1 -d "$drm_app_build" <"$grid_ui_patch"
             patch -p1 -d "$drm_app_build" <"$grid_ui_patch"
         fi
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$assets_patch" >/dev/null 2>&1; then
+            patch --dry-run --forward -p1 -d "$drm_app_build" <"$assets_patch"
+            patch --forward -p1 -d "$drm_app_build" <"$assets_patch"
+        fi
         order_patch="$root/firmware/prts-app-order.patch"
         if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$order_patch" >/dev/null 2>&1; then
             patch --forward -p1 -d "$drm_app_build" <"$order_patch"
         fi
+        scan_patch="$root/firmware/prts-app-scan.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$scan_patch" >/dev/null 2>&1; then
+            patch --forward -p1 -d "$drm_app_build" <"$scan_patch"
+        fi
+        screen_patch="$root/firmware/prts-screen.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$screen_patch" >/dev/null 2>&1; then
+            patch --forward -p1 -d "$drm_app_build" <"$screen_patch"
+        fi
+        manager_patch="$root/firmware/prts-wallpaper-manager.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$manager_patch" >/dev/null 2>&1; then
+            patch --dry-run --forward -p1 -d "$drm_app_build" <"$manager_patch"
+            patch --forward -p1 -d "$drm_app_build" <"$manager_patch"
+        fi
         credit_patch="$root/firmware/prts-project-credit.patch"
-        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$credit_patch" >/dev/null 2>&1; then
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$root/firmware/prts-credit-compact.patch" >/dev/null 2>&1 &&
+           ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$credit_patch" >/dev/null 2>&1; then
             patch --dry-run --forward -p1 -d "$drm_app_build" <"$credit_patch"
             patch --forward -p1 -d "$drm_app_build" <"$credit_patch"
+        fi
+        compact_patch="$root/firmware/prts-credit-compact.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$compact_patch" >/dev/null 2>&1; then
+            patch --dry-run --forward -p1 -d "$drm_app_build" <"$compact_patch"
+            patch --forward -p1 -d "$drm_app_build" <"$compact_patch"
+        fi
+        large_mp4_patch="$root/firmware/prts-mp4-large-file.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$large_mp4_patch" >/dev/null 2>&1; then
+            patch --dry-run --forward -p1 -d "$drm_app_build" <"$large_mp4_patch"
+            patch --forward -p1 -d "$drm_app_build" <"$large_mp4_patch"
+        fi
+        patch --dry-run --forward -p1 -d "$drm_app_build" <"$dynamic_patch"
+        patch --forward -p1 -d "$drm_app_build" <"$dynamic_patch"
+        launch_quote_patch="$root/firmware/prts-app-launch-quote.patch"
+        if ! patch --dry-run --silent -R -p1 -d "$drm_app_build" <"$launch_quote_patch" >/dev/null 2>&1; then
+            patch --dry-run --forward -p1 -d "$drm_app_build" <"$launch_quote_patch"
+            patch --forward -p1 -d "$drm_app_build" <"$launch_quote_patch"
         fi
         faad_build="$build/applications/sonix_music/vendor/faad2"
         "$cmake" -S "$drm_app_build" -B "$drm_app_build" \
@@ -122,12 +165,24 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
         fi
         sh -n rootfs/preinit
         install -D -m 0644 "$7/NOTICE.md" rootfs/usr/share/doc/arkepass-rev/NOTICE.md
+        install -m 0644 "$7/../upstream/epass-applications/applications/ebook_reader/vendor/crengine-ng/LICENSE" rootfs/usr/share/doc/arkepass-rev/COPYING.crengine-ng
         if [[ -n "$5" && -f "$5/COPYING" ]]; then
             install -m 0644 "$5/COPYING" rootfs/usr/share/doc/arkepass-rev/COPYING.launcher
         fi
+        install -m 0755 "$7/sdmount" rootfs/usr/sbin/sdmount
+        install -m 0755 "$4/../build/dosfstools-4.1/src/fsck.fat" rootfs/sbin/fsck.fat
+        "$4/bin/arm-linux-strip" --strip-unneeded rootfs/sbin/fsck.fat
+        # S01app runs before mdev initial_scan. Only the startup call checks the card.
+        sed -i "0,/^    remount_sd$/s|^    remount_sd$|    /usr/sbin/sdmount boot > /dev/null 2>\&1|" rootfs/etc/init.d/S01app
+        grep -Fq "/usr/sbin/sdmount boot" rootfs/etc/init.d/S01app
+        sh -n rootfs/usr/sbin/sdmount
+        python3 "$7/patch-audio-session-supervisor.py" rootfs/etc/init.d/S01app
+        sh -n rootfs/etc/init.d/S01app
+        test -x rootfs/sbin/fsck.fat
         test "$(cat rootfs/etc/passport-revision)" = "$1"
         test -f rootfs/lib/modules/5.4.99/kernel/sound/soc/codecs/passport-tac5242.ko
         test -x rootfs/etc/init.d/S18passport-hw
+        test -x rootfs/etc/init.d/S17passport-screen && test -x rootfs/usr/bin/passport-screen || exit 1
         if [[ -n "$2" ]]; then
             # RC2 chmods applications while scanning. A versioned path avoids
             # selecting an old binary copied into the persistent overlay.
@@ -139,8 +194,29 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
                 [[ -d "$old_sonix" ]] && rm -rf -- "$old_sonix"
             done
             test -z "$(find rootfs/app -maxdepth 1 -name "music_player-v*" -print -quit)"
+            # Emulator ships two shared cores and license files beside its executable.
+            if [[ -d "$2/emulator" ]]; then
+                application="rootfs/app/emulator"
+                install -d -m 0755 "$application" "$application/licenses"
+                install -m 0755 "$2/emulator/emulator" "$application/"
+                install -m 0644 "$2/emulator/gambatte_libretro.so" \
+                    "$2/emulator/quicknes_libretro.so" \
+                    "$2/emulator/gpsp_libretro.so" "$application/"
+                install -m 0644 "$2/emulator/appconfig.json" "$2/emulator/icon.png" \
+                    "$2/emulator/README.md" "$2/emulator/LICENSES.md" \
+                    "$2/emulator/NOTICES.md" "$application/"
+                install -m 0644 "$2/emulator/licenses/"* "$application/licenses/"
+                chown -R 0:0 "$application"
+                for file in emulator gambatte_libretro.so quicknes_libretro.so \
+                            gpsp_libretro.so \
+                            appconfig.json icon.png; do
+                    cmp "$2/emulator/$file" "$application/$file"
+                done
+                printf "Verified app and assets at /app/emulator\n"
+            fi
             for staged in "$2"/*; do
-                executable=$(python3 -c "import json,re,sys; app=json.load(open(sys.argv[1])); name=app[\"executable\"][\"file\"]; assert re.fullmatch(r\"(imu_cube|wallpaper_3d|sonix_music|video_player|recorder)-v[1-9][0-9]*\", name) and name.endswith(\"-v{}\".format(app[\"app_ver\"])); print(name)" "$staged/appconfig.json")
+                [[ "$staged" == "$2/emulator" ]] && continue
+                executable=$(python3 -c "import json,re,sys; app=json.load(open(sys.argv[1])); name=app[\"executable\"][\"file\"]; assert re.fullmatch(r\"(imu_cube|wallpaper_3d|sonix_music|video_player|recorder|ebook_reader)-v[1-9][0-9]*\", name) and name.endswith(\"-v{}\".format(app[\"app_ver\"])); print(name)" "$staged/appconfig.json")
                 if [[ "$executable" == sonix_music-v* ]]; then
                     test "$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"name\"])" "$staged/appconfig.json")" = "音乐播放器"
                 fi
@@ -151,6 +227,18 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
                     done
                     test -f rootfs/usr/lib/libtinyalsa.so.1
                     test -f rootfs/usr/lib/liblvgl.so.9
+                fi
+                if [[ "$executable" == ebook_reader-v* ]]; then
+                    # The stock image ships the old handwritten ebook_reader v1 with
+                    # the same UUID and a .txt extension mapping; it must not
+                    # compete with the new ebook_reader-v2 in the launcher.
+                    rm -rf -- rootfs/app/ebook_reader
+                    for old_ebook in rootfs/app/ebook_reader-v*; do
+                        [[ -d "$old_ebook" ]] && rm -rf -- "$old_ebook"
+                    done
+                    test ! -e rootfs/app/ebook_reader
+                    test -f rootfs/usr/lib/libstdc++.so.6
+                    test -f rootfs/usr/share/doc/arkepass-rev/COPYING.crengine-ng
                 fi
                 application="rootfs/app/$executable"
                 install -d -m 0755 "$application"
@@ -171,6 +259,9 @@ cp "$root/../board/rhodesisland/epass/scripts/ubinize-rootfs.cfg" "$work/"
                 for file in "$executable" appconfig.json icon.png; do
                     cmp "$staged/$file" "$application/$file"
                 done
+                if [[ "$executable" == sonix_music-v* ]]; then
+                    ln -sf "/app/$executable/$executable" rootfs/usr/bin/passport-music
+                fi
                 printf "Verified app and assets at /app/%s\n" "$executable"
             done
             driver=rootfs/lib/modules/5.4.99/kernel/drivers/iio/imu/st_lsm6dsx/st_lsm6dsx.ko

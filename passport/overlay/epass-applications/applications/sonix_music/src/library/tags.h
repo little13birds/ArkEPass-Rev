@@ -16,6 +16,7 @@ typedef struct {
     float rg_peak;
     bool has_rg;
     bool has_tags;
+    bool cue_whole; /* derived by scanner, not persisted as media metadata */
 } sonix_tags_t;
 
 void sonix_tags_read(const char *path, sonix_tags_t *out);

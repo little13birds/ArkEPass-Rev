@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include "tags.h"
+#include "epass_cue.h"
 #include "text_conv.h"
 
 #include <ctype.h>
@@ -703,6 +704,20 @@ static void read_tags_and_lyrics(const char *path, sonix_tags_t *out, char **lyr
 
 void sonix_tags_read(const char *path, sonix_tags_t *out)
 {
+    char cue[1024];unsigned number;
+    if (epass_cue_ref_id(path,cue,sizeof cue,&number)) {
+        epass_cue_ref_t ref;
+        memset(out,0,sizeof *out);
+        if (!epass_cue_ref_resolve(path,&ref)) return;
+        read_tags_and_lyrics(ref.audio,out,NULL);
+        if (*ref.title) snprintf(out->title,sizeof out->title,"%.*s",(int)sizeof out->title-1,ref.title);
+        if (*ref.performer) snprintf(out->artist,sizeof out->artist,"%.*s",(int)sizeof out->artist-1,ref.performer);
+        if (*ref.album) snprintf(out->album,sizeof out->album,"%.*s",(int)sizeof out->album-1,ref.album);
+        if (*ref.album_artist) snprintf(out->album_artist,sizeof out->album_artist,"%.*s",(int)sizeof out->album_artist-1,ref.album_artist);
+        out->track_number=(int)ref.number;
+        out->has_tags=true;
+        return;
+    }
     read_tags_and_lyrics(path, out, NULL);
 }
 

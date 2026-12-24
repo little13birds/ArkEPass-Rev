@@ -1,0 +1,52 @@
+--- a/src/apps/apps.c
++++ b/src/apps/apps.c
+@@ -208,8 +208,20 @@
+ extern int g_exitcode;
+ extern int g_running;
+ 
+ #ifndef _WIN32
++/* One shell word, safe for app directories and book/video paths with spaces. */
++static void write_shell_quoted(FILE *fp, const char *text) {
++    fputc('\'', fp);
++    for (const unsigned char *p = (const unsigned char *)text; p && *p; ++p) {
++        if (*p == '\'')
++            fputs("'\\''", fp);
++        else
++            fputc(*p, fp);
++    }
++    fputc('\'', fp);
++}
++
+ static int launch_app_foreground(const char *basename, const char *working_dir,
+                                  const char *args) {
+     if (!basename || !working_dir)
+         return -1;
+@@ -226,16 +238,21 @@
+         log_error("unable to write to /tmp/appstart???: %s", strerror(errno));
+         return -1;
+     }
+ 
+-    fprintf(fp, "#!/bin/sh\n");
+-    fprintf(fp, "chmod +x %s\n", exec);
+-    fprintf(fp, "cd %s\n", working_dir);
++    fputs("#!/bin/sh\n", fp);
++    fputs("chmod +x ", fp);
++    write_shell_quoted(fp, exec);
++    fputc('\n', fp);
++    fputs("cd ", fp);
++    write_shell_quoted(fp, working_dir);
++    fputc('\n', fp);
++    write_shell_quoted(fp, exec);
+     if (args && args[0] != '\0') {
+-        fprintf(fp, "%s %s\n", exec, args);
+-    } else {
+-        fprintf(fp, "%s\n", exec);
+-    }
++        fputc(' ', fp);
++        write_shell_quoted(fp, args);
++    }
++    fputc('\n', fp);
+ 
+     fflush(fp);
+     fsync(fileno(fp));
+     fclose(fp);

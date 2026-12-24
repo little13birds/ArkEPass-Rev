@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "state.h"
+#include "sonix_paths.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -71,7 +72,7 @@ void sonix_state_copy_cfg(sonix_state_t *dst, const sonix_state_t *src)
 void sonix_state_init(sonix_state_t *state, const char *dir)
 {
     memset(state, 0, sizeof(*state));
-    snprintf(state->dir, sizeof(state->dir), "%s", dir && dir[0] ? dir : "/sd/.sonix_music");
+    snprintf(state->dir, sizeof(state->dir), "%s", dir && dir[0] ? dir : SONIX_DATA_DIR);
     state->volume = 10;
     state->play_mode = PLAY_MODE_NORMAL;
     state->cover_visible = true;

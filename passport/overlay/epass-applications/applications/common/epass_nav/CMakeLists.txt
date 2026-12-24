@@ -1,4 +1,4 @@
-add_library(epass_nav STATIC epass_nav.c epass_volume_overlay.c epass_key_indicator.c)
+add_library(epass_nav STATIC epass_nav.c epass_volume_overlay.c epass_key_indicator.c epass_dialogs.c)
 target_compile_features(epass_nav PUBLIC c_std_11)
 target_include_directories(epass_nav PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(epass_nav PRIVATE -Wall -Wextra -Wpedantic)

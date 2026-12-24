@@ -2,19 +2,27 @@
  * Minimal ISO-BMFF (MP4) demuxer. See mp4_demux.h.
  */
 
+#define _FILE_OFFSET_BITS 64
+#define _POSIX_C_SOURCE 200809L
 #include "mp4_demux.h"
 
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define FOURCC(a, b, c, d) \
 	(((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | \
 	 ((uint32_t)(c) << 8) | (uint32_t)(d))
+
+/* Sanity caps so a corrupt/hostile stsz/avcC can't drive a huge malloc at
+ * open on a tight-RAM target. The decoder enforces its own (smaller) sample
+ * limit afterwards; these are just the "don't OOM the box" ceilings. */
+#define MP4_MAX_SAMPLE_SIZE   (4u * 1024 * 1024)
+#define MP4_MAX_EXTRADATA     (64u * 1024)
 
 static uint32_t rd_u16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
 static uint32_t rd_u32(const uint8_t *p)
@@ -46,22 +54,26 @@ static bool box_next(struct box_iter *it, uint32_t *type,
 	uint64_t size;
 	unsigned int hdr = 8;
 
-	if (p + 8 > it->end)
+	/* it->p 恒 <= it->end (每次前进都经过下面的 size 校验), 故 end-p 非负可用。
+	 * 一律拿 size 跟剩余空间做减法比较, 不写 p+size —— size 由文件 32/64 位字段
+	 * 决定可达 2^64, p+size 会让指针本身溢出(UB), 且回绕后能骗过 > end 的检查。 */
+	uint64_t avail = (uint64_t)(it->end - p);
+	if (avail < 8)
 		return false;
 
 	size = rd_u32(p);
 	*type = rd_u32(p + 4);
 
 	if (size == 1) {
-		if (p + 16 > it->end)
+		if (avail < 16)
 			return false;
 		size = rd_u64(p + 8);
 		hdr = 16;
 	} else if (size == 0) {
-		size = (uint64_t)(it->end - p);
+		size = avail;
 	}
 
-	if (size < hdr || p + size > it->end)
+	if (size < hdr || size > avail)
 		return false;
 
 	*payload = p + hdr;
@@ -144,7 +156,9 @@ static int parse_stsd(struct mp4_demux *m, const uint8_t *data, uint64_t size)
 		}
 	}
 
-	m->extradata = cfg;
+	/* transient pointer into the read-only map; mp4_open() replaces it with
+	 * an owned malloc'd copy before dropping the mapping */
+	m->extradata = (uint8_t *)cfg;
 	m->extradata_size = (unsigned int)cfg_size;
 
 	if (m->codec == MP4_CODEC_H264) {
@@ -197,9 +211,24 @@ static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
 	sample_count = rd_u32(stsz + 8);
 	if (sample_count == 0)
 		return -1;
+	/* sample_count 是 32 位可控字段, 不设上限 calloc 会请求上 GB 内存 ——
+	 * 64MB 设备直接 OOM。用文件实际尺寸/表长度封顶: 变长模式下每个 sample 在
+	 * stsz 表里占 4 字节, 定长模式下总数据量不能超过整个文件, 都不可能超过
+	 * 文件字节数, 畸形的巨大计数据此被挡在 calloc 之前。 */
+	if (sample_size_default == 0) {
+		if ((uint64_t)sample_count > (stsz_sz - 12) / 4)
+			return -1;
+	} else if ((uint64_t)sample_count * sample_size_default > m->map_size) {
+		return -1;
+	}
 
 	chunk_count = (stco_sz >= 8) ? rd_u32(stco + 4) : 0;
 	if (chunk_count == 0)
+		return -1;
+	/* chunk_count 同为可控 32 位字段。build_samples 的 stsc 遍历会跑满
+	 * chunk_count 次(spc==0 的块 sample_idx 不前进), 不封顶就是 40 亿次死循环。
+	 * 每块偏移在 stco/co64 表里占 4/8 字节, 条目数不可能超过表长。 */
+	if (chunk_count > (stco_sz - 8) / (is_co64 ? 8 : 4))
 		return -1;
 
 	m->samples = calloc(sample_count, sizeof(*m->samples));
@@ -261,6 +290,7 @@ static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
 				off = rd_u32(stco + 8 + (uint64_t)ci * 4);
 
 			for (k = 0; k < spc && sample_idx < sample_count; k++) {
+				if (off > m->map_size || m->samples[sample_idx].size > m->map_size - off) goto fail;
 				m->samples[sample_idx].offset = off;
 				off += m->samples[sample_idx].size;
 				sample_idx++;
@@ -360,6 +390,54 @@ static bool parse_trak(struct mp4_demux *m, const uint8_t *trak, uint64_t size)
 	return true;
 }
 
+/* Read the top-level box headers without mapping the video payload. */
+static bool read_exact(int fd, uint64_t offset, void *buf, size_t length)
+{
+	uint8_t *p = buf;
+	while (length) {
+		size_t chunk = length > 1048576 ? 1048576 : length;
+		ssize_t n = pread(fd, p, chunk, (off_t)offset);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return false;
+		p += n;
+		offset += (uint64_t)n;
+		length -= (size_t)n;
+	}
+	return true;
+}
+
+static bool load_moov(struct mp4_demux *m, uint64_t *length)
+{
+	uint64_t offset = 0;
+	while (m->map_size - offset >= 8) {
+		uint8_t hdr[16];
+		if (!read_exact(m->fd, offset, hdr, 8)) return false;
+		uint64_t size = rd_u32(hdr);
+		uint32_t type = rd_u32(hdr + 4);
+		unsigned header = 8;
+		if (size == 1) {
+			if (m->map_size - offset < 16 || !read_exact(m->fd, offset+8, hdr+8, 8)) return false;
+			size = rd_u64(hdr+8);
+			header = 16;
+		} else if (size == 0) size = m->map_size - offset;
+		if (size < header || size > m->map_size - offset) return false;
+		if (type == FOURCC('m','o','o','v')) {
+			*length = size-header;
+			if (!*length || *length > SIZE_MAX) return false;
+			uint8_t *data = malloc((size_t)*length);
+			if (!data) return false;
+			if (!read_exact(m->fd, offset+header, data, (size_t)*length)) {
+				free(data);
+				return false;
+			}
+			m->map = data;
+			return true;
+		}
+		offset += size;
+	}
+	return false;
+}
+
 int mp4_open(struct mp4_demux *m, const char *path)
 {
 	struct stat st;
@@ -383,18 +461,11 @@ int mp4_open(struct mp4_demux *m, const char *path)
 		goto fail;
 
 	m->map_size = (uint64_t)st.st_size;
-	m->map = mmap(NULL, m->map_size, PROT_READ, MAP_PRIVATE, m->fd, 0);
-	if (m->map == MAP_FAILED) {
-		m->map = NULL;
-		fprintf(stderr, "mp4: mmap failed\n");
+	if (!load_moov(m, &moov_sz)) {
+		fprintf(stderr, "mp4: no readable moov box\n");
 		goto fail;
 	}
-
-	if (!find_box(m->map, m->map_size, FOURCC('m', 'o', 'o', 'v'), &moov,
-		      &moov_sz)) {
-		fprintf(stderr, "mp4: no moov box\n");
-		goto fail;
-	}
+	moov = m->map;
 
 	/* Iterate trak boxes, pick the video one. */
 	box_iter_init(&it, moov, moov_sz);
@@ -412,6 +483,40 @@ int mp4_open(struct mp4_demux *m, const char *path)
 		goto fail;
 	}
 
+	/*
+	 * Header parsed. Lift extradata out of the map into an owned copy and
+	 * allocate the reusable sample buffer, then drop the mapping — playback
+	 * reads samples with pread() so a removed card can't SIGBUS us.
+	 * (m->extradata still points into the map here; on any goto fail before
+	 * this, mp4_close frees the header and must NOT free it — hence the map!=NULL
+	 * guard there.)
+	 */
+	if (m->max_sample_size > MP4_MAX_SAMPLE_SIZE ||
+	    m->extradata_size > MP4_MAX_EXTRADATA) {
+		fprintf(stderr, "mp4: implausible sizes (sample=%u extradata=%u)\n",
+			m->max_sample_size, m->extradata_size);
+		goto fail;
+	}
+
+	if (m->extradata_size) {
+		uint8_t *ed = malloc(m->extradata_size);
+		if (!ed)
+			goto fail;
+		memcpy(ed, m->extradata, m->extradata_size);
+		m->extradata = ed;		/* owned now */
+	} else {
+		m->extradata = NULL;
+	}
+	m->sample_buf_cap = m->max_sample_size;
+	m->sample_buf = malloc(m->sample_buf_cap ? m->sample_buf_cap : 1);
+	if (!m->sample_buf) {
+		free(m->extradata);		/* owned copy; avoid leak */
+		m->extradata = NULL;
+		goto fail;
+	}
+
+	free((void *)m->map);
+	m->map = NULL;
 	return 0;
 
 fail:
@@ -424,21 +529,41 @@ void mp4_close(struct mp4_demux *m)
 	if (m->samples)
 		free(m->samples);
 	if (m->map)
-		munmap((void *)m->map, m->map_size);
+		/* header buffer => extradata points into it, not owned */
+		free((void *)m->map);
+	else if (m->extradata)
+		free(m->extradata);		/* owned copy lifted out of the map */
+	if (m->sample_buf)
+		free(m->sample_buf);
 	if (m->fd >= 0)
 		close(m->fd);
 	memset(m, 0, sizeof(*m));
 	m->fd = -1;
 }
 
-const uint8_t *mp4_sample_data(const struct mp4_demux *m, unsigned int index)
+int mp4_read_sample(struct mp4_demux *m, unsigned int index,
+		    const uint8_t **data, uint32_t *size)
 {
 	const struct mp4_sample *s;
 
 	if (index >= m->samples_count)
-		return NULL;
+		return MP4_ERR_RANGE;
 	s = &m->samples[index];
-	if (s->offset + s->size > m->map_size)
-		return NULL;
-	return m->map + s->offset;
+	if (s->size > m->sample_buf_cap)
+		return MP4_ERR_RANGE;	/* can't happen: buf == max_sample_size */
+
+	if (!read_exact(m->fd, s->offset, m->sample_buf, s->size))
+		return MP4_ERR_IO;	/* short read / EIO: card gone, stop */
+
+	if (data)
+		*data = m->sample_buf;
+	if (size)
+		*size = s->size;
+	return MP4_OK;
+}
+
+const uint8_t *mp4_sample_data(struct mp4_demux *m, unsigned int index)
+{
+	const uint8_t *data = NULL;
+	return mp4_read_sample(m, index, &data, NULL) == MP4_OK ? data : NULL;
 }

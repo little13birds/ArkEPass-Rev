@@ -1,0 +1,1193 @@
+/***************************************************************************
+ *   crengine-ng                                                           *
+ *   Copyright (C) 2020,2021 poire-z <poire-z@users.noreply.github.com>    *
+ *   Copyright (C) 2020 jperon <cataclop@hotmail.com>                      *
+ *   Copyright (C) 2020 Jellby <jellby@yahoo.com>                          *
+ *   Copyright (C) 2020 roshavagarga <roshavagarga@users.noreply.github.com>
+ *   Copyright (C) 2020 Strana (eng: Page) <strn@users.noreply.github.com> *
+ *   Copyright (C) 2020-2022,2026 Aleksey Chernov <valexlin@gmail.com>     *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or         *
+ *   modify it under the terms of the GNU General Public License           *
+ *   as published by the Free Software Foundation; either version 2        *
+ *   of the License, or (at your option) any later version.                *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the Free Software           *
+ *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,            *
+ *   MA 02110-1301, USA.                                                   *
+ ***************************************************************************/
+
+// IMPORTANT : when making changes in language detection logic and per-language
+// rules here, be sure to also bump FORMATTING_VERSION_ID in src/lvtinydom.cpp
+
+#include "textlang.h"
+
+#include <crhyphman.h>
+#include <ldomnode.h>
+#include <fb2def.h>
+#include <crlog.h>
+
+#if (USE_UTF8PROC == 1)
+#include <utf8proc.h>
+#endif
+#if USE_LIBUNIBREAK == 1
+#include <linebreak.h>
+#endif
+#if USE_LOCALE_DATA == 1
+#include <crlocaledata.h>
+#endif
+
+// Uncomment to see which lang_tags are seen and lang_cfg created
+// #define DEBUG_LANG_USAGE
+
+// Check a lang tag (or its first part) against a lang (without subparts)
+static bool langStartsWith(const lString32 lang_tag, const char* prefix) {
+    if (!prefix || !prefix[0])
+        return true;
+    int prefix_len = 0;
+    for (const char* p = prefix; *p; p++)
+        prefix_len++;
+    int lang_len = lang_tag.length();
+    if (lang_len < prefix_len)
+        return false;
+    const lChar32* s1 = lang_tag.c_str();
+    const lChar8* s2 = prefix;
+    for (int i = 0; i < prefix_len; i++)
+        if (s1[i] != (lChar32)s2[i])
+            return false;
+    if (lang_len == prefix_len) // "en" starts with "en"
+        return true;
+    if (s1[prefix_len] == '-') // "en-" starts with "en", but "eno" does not
+        return true;
+    return false;
+}
+
+// Init global TextLangMan members
+lString32 TextLangMan::_main_lang = TEXTLANG_DEFAULT_MAIN_LANG_32;
+bool TextLangMan::_embedded_langs_enabled = TEXTLANG_DEFAULT_EMBEDDED_LANGS_ENABLED;
+LVPtrVector<TextLangCfg> TextLangMan::_lang_cfg_list;
+
+bool TextLangMan::_hyphenation_enabled = TEXTLANG_DEFAULT_HYPHENATION_ENABLED;
+bool TextLangMan::_hyphenation_soft_hyphens_only = TEXTLANG_DEFAULT_HYPH_SOFT_HYPHENS_ONLY;
+bool TextLangMan::_hyphenation_force_algorithmic = TEXTLANG_DEFAULT_HYPH_FORCE_ALGORITHMIC;
+bool TextLangMan::_overridden_hyph_method = !TEXTLANG_DEFAULT_HYPHENATION_ENABLED || TEXTLANG_DEFAULT_HYPH_SOFT_HYPHENS_ONLY || TEXTLANG_DEFAULT_HYPH_FORCE_ALGORITHMIC;
+// These will be set when we can
+HyphMethod* TextLangMan::_no_hyph_method = NULL;
+HyphMethod* TextLangMan::_algo_hyph_method = NULL;
+HyphMethod* TextLangMan::_soft_hyphens_method = NULL;
+
+TextLangMan::TextLangMan() {
+}
+
+TextLangMan::~TextLangMan() {
+}
+
+lUInt32 TextLangMan::getHash() {
+    lUInt32 hash = _main_lang.getHash();
+    hash = hash << 4;
+    hash = hash + (_embedded_langs_enabled << 3);
+    hash = hash + (_hyphenation_soft_hyphens_only << 2);
+    hash = hash + (_hyphenation_force_algorithmic << 1);
+    hash = hash + _hyphenation_enabled;
+    // printf("TextLangMan::getHash %x\n", hash);
+    return hash;
+}
+
+// No need to explicitely call this in frontend code.
+// Calling HyphMan::uninit() will have this one called.
+void TextLangMan::uninit() {
+    _lang_cfg_list.clear();
+}
+
+// For HyphMan legacy methods
+void TextLangMan::setMainLangFromHyphDict(lString32 id) {
+    // When setting up TextlangMan thru HyphMan legacy methods,
+    // disable embedded langs, for a consistent hyphenation.
+    TextLangMan::setEmbeddedLangsEnabled(false);
+    // Update flags if asked for @none, @softhyphens or @algorithm
+    TextLangMan::setHyphenationEnabled(id != HYPH_DICT_ID_NONE);
+    TextLangMan::setHyphenationSoftHyphensOnly(id == HYPH_DICT_ID_SOFTHYPHENS);
+    TextLangMan::setHyphenationForceAlgorithmic(id == HYPH_DICT_ID_ALGORITHM);
+
+    HyphDictionaryList* dictList = HyphMan::getDictList();
+    for (int i = 0; dictList && i < dictList->length(); i++) {
+        HyphDictionary* dict = dictList->get(i);
+        if (id == dict->getId()) {
+            TextLangMan::setMainLang(lString32(dict->getLangTag()));
+#ifdef DEBUG_LANG_USAGE
+            printf("TextLangMan::setMainLangFromHyphDict %s => %s\n",
+                   UnicodeToLocal(id).c_str(), UnicodeToLocal(TextLangMan::getMainLang()).c_str());
+#endif
+            return;
+        }
+    }
+
+    CRLog::warn("lang not found for hyphenation dict: %s\n", UnicodeToLocal(id).c_str());
+}
+
+// Return the (single and cached) TextLangCfg for the provided lang_tag
+TextLangCfg* TextLangMan::getTextLangCfg(lString32 lang_tag) {
+    if (!_embedded_langs_enabled) {
+        // Drop provided lang_tag: always return main lang TextLangCfg
+        lang_tag = _main_lang;
+    }
+    // Not sure if we can lowercase lang_tag and avoid duplicate (Harfbuzz might
+    // need the proper lang tag with some parts starting with some uppercase letter)
+    for (int i = 0; i < _lang_cfg_list.length(); i++) {
+        if (_lang_cfg_list[i]->_lang_tag == lang_tag) {
+            // printf("TextLangCfg %s reused\n", UnicodeToLocal(lang_tag).c_str());
+            // There should rarely be more than 3 lang in a document, so move
+            // any requested far down in the list at top to shorten next loops.
+            if (i > 2) {
+                _lang_cfg_list.move(0, i);
+                return _lang_cfg_list[0];
+            }
+            return _lang_cfg_list[i];
+        }
+    }
+    // Not found in cache: create it
+    TextLangCfg* lang_cfg = new TextLangCfg(lang_tag);
+    _lang_cfg_list.add(lang_cfg); // and cache it
+    return lang_cfg;
+}
+
+TextLangCfg* TextLangMan::getTextLangCfg() {
+    // No lang_tag specified: return main lang one
+    return TextLangMan::getTextLangCfg(_main_lang);
+}
+
+TextLangCfg* TextLangMan::getTextLangCfg(ldomNode* node) {
+    if (!_embedded_langs_enabled || !node) {
+        // No need to look at nodes: return main lang one
+        return TextLangMan::getTextLangCfg(_main_lang);
+    }
+    if (node->isText())
+        node = node->getParentNode();
+    // We are usually called from renderFinalBlock() with a node that
+    // we know has a lang= attribute.
+    // But we may be called in other contexts (e.g. writeNodeEx) with
+    // any node: so, look at this node parents for that lang= attribute.
+    for (; !node->isRoot(); node = node->getParentNode()) {
+        if (node->hasAttribute(attr_lang)) {
+            lString32 lang_tag = node->getAttributeValue(attr_lang);
+            if (!lang_tag.empty())
+                return TextLangMan::getTextLangCfg(lang_tag);
+        }
+    }
+    // No parent with lang= attribute: return main lang one
+    return TextLangMan::getTextLangCfg(_main_lang);
+}
+
+int TextLangMan::getLangNodeIndex(ldomNode* node) {
+    if (!_embedded_langs_enabled || !node) {
+        // No need to look up if !_embedded_langs_enabled
+        return 0;
+    }
+    if (node->isText())
+        node = node->getParentNode();
+    for (; !node->isRoot(); node = node->getParentNode()) {
+        if (node->hasAttribute(attr_lang)) {
+            if (!node->getAttributeValue(attr_lang).empty()) {
+                return node->getDataIndex();
+            }
+        }
+    }
+    return 0;
+}
+
+// For HyphMan::hyphenate()
+HyphMethod* TextLangMan::getMainLangHyphMethod() {
+    return getTextLangCfg()->getHyphMethod();
+}
+
+void TextLangMan::resetCounters() {
+    for (int i = 0; i < _lang_cfg_list.length(); i++) {
+        _lang_cfg_list[i]->resetCounters();
+    }
+}
+
+// TextLangCfg object: per language holder of language specificities
+
+// For CSS "content: open-quote / close-quote"
+typedef struct quotes_spec
+{
+    const char* lang_tag;
+    const lChar32* open_quote_level_1;
+    const lChar32* close_quote_level_1;
+    const lChar32* open_quote_level_2;
+    const lChar32* close_quote_level_2;
+} quotes_spec;
+
+// List built 20200601 from https://html.spec.whatwg.org/multipage/rendering.html#quotes
+// 2nd part of lang_tag lowercased for easier comparison, and if multiple
+// lang_tag with the same starting chars, put the longest first.
+// Small issue: 3-letters lang tag not specified here might match
+// a 2-letter lang tag specified here ("ito" will get those from "it").
+static const quotes_spec _quotes_spec_table[] = {
+    { "af", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "agq", U"\x201e", U"\x201d", U"\x201a", U"\x2019" },     /* „ ” ‚ ’ */
+    { "ak", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "am", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" },      /* « » ‹ › */
+    { "ar", U"\x201d", U"\x201c", U"\x2019", U"\x2018" },      /* ” “ ’ ‘ */
+    { "asa", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "ast", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },     /* « » “ ” */
+    { "az-cyrl", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" }, /* « » ‹ › */
+    { "az", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "bas", U"\x00ab", U"\x00bb", U"\x201e", U"\x201c" },     /* « » „ “ */
+    { "bem", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "bez", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "be", U"\x00ab", U"\x00bb", U"\x201e", U"\x201c" },      /* « » „ “ */
+    { "bg", U"\x201e", U"\x201c", U"\x2018", U"\x2019" },      /* „ “ ‘ ’ */
+    { "bm", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },      /* « » “ ” */
+    { "bn", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "brx", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "br", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },      /* « » “ ” */
+    { "bs-cyrl", U"\x201e", U"\x201c", U"\x201a", U"\x2018" }, /* „ “ ‚ ‘ */
+    { "bs", U"\x201e", U"\x201d", U"\x2018", U"\x2019" },      /* „ ” ‘ ’ */
+    { "ca", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },      /* « » “ ” */
+    { "cgg", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "chr", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "cs", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },      /* „ “ ‚ ‘ */
+    { "cy", U"\x2018", U"\x2019", U"\x201c", U"\x201d" },      /* ‘ ’ “ ” */
+    { "dav", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "da", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "de", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },      /* „ “ ‚ ‘ */
+    { "dje", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "dsb", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },     /* „ “ ‚ ‘ */
+    { "dua", U"\x00ab", U"\x00bb", U"\x2018", U"\x2019" },     /* « » ‘ ’ */
+    { "dyo", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },     /* « » “ ” */
+    { "dz", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "ebu", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "ee", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "el", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },      /* « » “ ” */
+    { "en", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "eo", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "es", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },      /* « » “ ” */
+    { "et", U"\x201e", U"\x201c", U"\x00ab", U"\x00bb" },      /* „ “ « » */
+    { "eu", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" },      /* « » ‹ › */
+    { "ewo", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },     /* « » “ ” */
+    { "fa", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" },      /* « » ‹ › */
+    { "ff", U"\x201e", U"\x201d", U"\x201a", U"\x2019" },      /* „ ” ‚ ’ */
+    { "fil", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },     /* “ ” ‘ ’ */
+    { "fi", U"\x201d", U"\x201d", U"\x2019", U"\x2019" },      /* ” ” ’ ’ */
+    { "fo", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "fr-ch", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" },   /* « » ‹ › */
+    // { "fr",    U"\x00ab", U"\x00bb", U"\x00ab", U"\x00bb" }, /* « » « » */  /* Same pair for both level, bit sad... */
+    { "fr", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },
+    /* « » “ ” */ /* Better to have "fr" just as "it" */
+    { "fur", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },
+    /* « » “ ” */                                          /* Defaulting to "it", needs verification */
+    { "ga", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "gd", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "gl", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "gsw", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" }, /* « » ‹ › */
+    { "guz", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "gu", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "ha", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "he", U"\x201d", U"\x201d", U"\x2019", U"\x2019" },  /* ” ” ’ ’ */
+    { "hi", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "hr", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },  /* „ “ ‚ ‘ */
+    { "hsb", U"\x201e", U"\x201c", U"\x201a", U"\x2018" }, /* „ “ ‚ ‘ */
+    { "hu", U"\x201e", U"\x201d", U"\x00bb", U"\x00ab" },  /* „ ” » « */
+    { "hy", U"\x00ab", U"\x00bb", U"\x00ab", U"\x00bb" },  /* « » « » */
+    { "id", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "ig", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "is", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },  /* „ “ ‚ ‘ */
+    { "it", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },  /* « » “ ” */
+    { "ja", U"\x300c", U"\x300d", U"\x300e", U"\x300f" },  /* 「 」 『 』 */
+    { "jgo", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" }, /* « » ‹ › */
+    { "jmc", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "kab", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" }, /* « » “ ” */
+    { "kam", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "ka", U"\x201e", U"\x201c", U"\x2018", U"\x2019" },  /* „ “ “ ” */
+    { "kde", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "kea", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "khq", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "ki", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "kkj", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" }, /* « » ‹ › */
+    { "kk", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },  /* « » “ ” */
+    { "kln", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "km", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "kn", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "ko", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "ksb", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "ksf", U"\x00ab", U"\x00bb", U"\x2018", U"\x2019" }, /* « » ‘ ’ */
+    { "ky", U"\x00ab", U"\x00bb", U"\x201e", U"\x201c" },  /* « » „ “ */
+    { "la-lit", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },
+    /* « » “ ” */ /* "la" just as "it" */
+    { "la", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },
+    /* « » “ ” */                                          /* "la" just as "it" */
+    { "lag", U"\x201d", U"\x201d", U"\x2019", U"\x2019" }, /* ” ” ’ ’ */
+    { "lb", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },  /* „ “ ‚ ‘ */
+    { "lg", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "ln", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "lo", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "lrc", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "lt", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },  /* „ “ ‚ ‘ */
+    { "luo", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "luy", U"\x201e", U"\x201c", U"\x201a", U"\x2018" }, /* „ “ ‚ ‘ */
+    { "lu", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "lv", U"\x201c", U"\x201d", U"\x201e", U"\x201d" },  /* “ ” „ ” */
+    { "mas", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "mer", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "mfe", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "mgo", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "mg", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },  /* « » “ ” */
+    { "mk", U"\x201e", U"\x201c", U"\x2019", U"\x2018" },  /* „ “ ’ ‘ */
+    { "ml", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "mn", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "mr", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "ms", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "mt", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "mua", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" }, /* « » “ ” */
+    { "my", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "mzn", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" }, /* « » ‹ › */
+    { "naq", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "nb", U"\x00ab", U"\x00bb", U"\x2018", U"\x2019" },  /* « » ‘ ’ */
+    { "nd", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "ne", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "nl", U"\x2018", U"\x2019", U"\x201c", U"\x201d" },  /* ‘ ’ “ ” */
+    { "nmg", U"\x201e", U"\x201d", U"\x00ab", U"\x00bb" }, /* „ ” « » */
+    { "nnh", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" }, /* « » “ ” */
+    { "nn", U"\x00ab", U"\x00bb", U"\x2018", U"\x2019" },  /* « » ‘ ’ */
+    { "nus", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "nyn", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "oc", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },  /* « » “ ” */
+    { "pa", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "pl", U"\x201e", U"\x201d", U"\x00ab", U"\x00bb" },  /* „ ” « » */
+    { "pms", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },
+    /* « » “ ” */                                               /* Defaulting to "it", needs verification */
+    { "pt-br", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },    /* “ ” ‘ ’ */
+    { "pt-pt", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },    /* « » “ ” */
+    { "pt", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },       /* « » “ ” */
+    { "rm", U"\x00ab", U"\x00bb", U"\x2039", U"\x203a" },       /* « » ‹ › */
+    { "rn", U"\x201d", U"\x201d", U"\x2019", U"\x2019" },       /* ” ” ’ ’ */
+    { "rof", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "ro", U"\x201e", U"\x201d", U"\x00ab", U"\x00bb" },       /* „ ” « » */
+    { "ru", U"\x00ab", U"\x00bb", U"\x201e", U"\x201c" },       /* « » „ “ */
+    { "rwk", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "rw", U"\x00ab", U"\x00bb", U"\x2018", U"\x2019" },       /* « » ‘ ’ */
+    { "sah", U"\x00ab", U"\x00bb", U"\x201e", U"\x201c" },      /* « » „ “ */
+    { "saq", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "sbp", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "seh", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "ses", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "sg", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },       /* « » “ ” */
+    { "shi-latn", U"\x00ab", U"\x00bb", U"\x201e", U"\x201d" }, /* « » „ ” */
+    { "shi", U"\x00ab", U"\x00bb", U"\x201e", U"\x201d" },      /* « » „ ” */
+    { "si", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "sk", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },       /* „ “ ‚ ‘ */
+    { "sl", U"\x201e", U"\x201c", U"\x201a", U"\x2018" },       /* „ “ ‚ ‘ */
+    { "sn", U"\x201d", U"\x201d", U"\x2019", U"\x2019" },       /* ” ” ’ ’ */
+    { "so", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "sq", U"\x00ab", U"\x00bb", U"\x201c", U"\x201d" },       /* « » “ ” */
+    { "sr-latn", U"\x201e", U"\x201c", U"\x2018", U"\x2018" },  /* „ “ ‘ ‘ */
+    { "sr", U"\x201e", U"\x201d", U"\x2019", U"\x2019" },       /* „ ” ’ ’ */
+    { "sv", U"\x201d", U"\x201d", U"\x2019", U"\x2019" },       /* ” ” ’ ’ */
+    { "sw", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "ta", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "teo", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "te", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "th", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "ti-er", U"\x2018", U"\x2019", U"\x201c", U"\x201d" },    /* ‘ ’ “ ” */
+    { "tk", U"\x201c", U"\x201d", U"\x201c", U"\x201d" },       /* “ ” “ ” */
+    { "to", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "tr", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "twq", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "tzm", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "uk", U"\x00ab", U"\x00bb", U"\x201e", U"\x201c" },       /* « » „ “ */
+    { "ur", U"\x201d", U"\x201c", U"\x2019", U"\x2018" },       /* ” “ ’ ‘ */
+    { "uz-cyrl", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },  /* “ ” ‘ ’ */
+    { "uz", U"\x201c", U"\x201d", U"\x2019", U"\x2018" },       /* “ ” ’ ‘ */
+    { "vai-latn", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "vai", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "vi", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "vun", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "xog", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },      /* “ ” ‘ ’ */
+    { "yav", U"\x00ab", U"\x00bb", U"\x00ab", U"\x00bb" },      /* « » « » */
+    { "yo", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "yue-hans", U"\x201c", U"\x201d", U"\x2018", U"\x2019" }, /* “ ” ‘ ’ */
+    { "yue", U"\x300c", U"\x300d", U"\x300e", U"\x300f" },      /* 「 」 『 』 */
+    { "zgh", U"\x00ab", U"\x00bb", U"\x201e", U"\x201d" },      /* « » „ ” */
+    { "zh-hant", U"\x300c", U"\x300d", U"\x300e", U"\x300f" },  /* 「 」 『 』 */
+    { "zh", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { "zu", U"\x201c", U"\x201d", U"\x2018", U"\x2019" },       /* “ ” ‘ ’ */
+    { NULL, NULL, NULL, NULL, NULL }
+};
+// Default to quotes for English
+static const quotes_spec _quotes_spec_default = { "", U"\x201c", U"\x201d", U"\x2018", U"\x2019" };
+
+#if 0
+// Next block of code is disabled, as we can no longer use the internal
+//  libunibreak API starting from version 8.0.
+
+// TODO: It is necessary to investigate alternative ways to implement these tweaks, for example, via post-processing.
+
+#if USE_LIBUNIBREAK == 1
+#if UNIBREAK_VERSION >= 0x0600
+lChar32 lb_char_sub_func_english(struct LineBreakContext* lbpCtx, const lChar32* text, int pos, int next_usable) {
+    // https://github.com/koreader/crengine/issues/364
+    // Normally, line breaks are allowed at both sides of an em-dash.
+    // When an em-dash is at the "end of a word" (or beginning), we want to avoid separating it from its word,
+    // this is detected by looking for letters/numbers at both sides of the dash, if on any side a space
+    // is closer than any letter/number, treat it as a non-breakable dash.
+    // The current implementation does not allow examining the following characters beyond the current node,
+    // so the detection is not perfect and we replace the dash with "opening" or "closing" characters
+    // (or "ambiguous), to play safer (note that "}" allows a break after, while ")" doesn't).
+    //
+    // The intent is the following:
+    //   blah—blah                     ->  —  (break before or after)
+    //   blah “—blah , <p>—blah        ->  {  (do not break after)
+    //   blah—” Blah , blah—”</p>      ->  }  (do not break before)
+    //   blah — blah , blah —<em>blah  ->  "  (break only at spaces)
+    switch (text[pos]) {
+        case 0x2014: // em dash
+        case 0x2E3A: // two-em dash
+        case 0x2E3B: // three-em dash
+        {
+            // The variable "replacement" will be the output char,
+            // we start by setting it to the actual input char.
+            // It will be '{' if no-break on right,
+            //            '}' if no-break on left,
+            //            '"' if no-break on both.
+            lChar32 replacement = text[pos];
+            int new_pos;
+            enum LineBreakClass new_lbc;
+            // 1. Detect no-break on right (scan left of dash)
+            //
+            // already at the beginning of text
+            if (pos == 0) {
+                replacement = '{';
+            } else {
+                // inspect preceding characters
+                new_pos = pos;
+                while (new_pos > 0) {
+                    new_pos--;
+                    new_lbc = lb_get_char_class(lbpCtx, text[new_pos]);
+                    if (new_lbc == LBP_AL || new_lbc == LBP_NU) {
+                        // found word / number
+                        break;
+                    } else if (new_lbc == LBP_SP || new_pos == 0) {
+                        // found space or beginning
+                        replacement = '{';
+                        break;
+                    }
+                }
+            }
+            // 2. Detect no-break on left (scan right of dash)
+            //    If already no-break on right, replacement will be '"'
+            //
+            // already at the end of text
+            if (next_usable == 0) {
+                replacement = (replacement == '{') ? '"' : '}';
+            } else {
+                // inspect following characters
+                new_pos = pos;
+                while (new_pos < pos + next_usable) {
+                    new_pos++;
+                    new_lbc = lb_get_char_class(lbpCtx, text[new_pos]);
+                    if (new_lbc == LBP_AL || new_lbc == LBP_NU) {
+                        // found word / number
+                        break;
+                    } else if (new_lbc == LBP_SP || new_pos == pos + next_usable) {
+                        // found space or end (of the current text node, there could be letters beyond)
+                        replacement = (replacement == '{') ? '"' : '}';
+                        break;
+                    }
+                }
+            }
+            return replacement;
+        } break;
+        default:
+            break;
+    }
+    return text[pos];
+}
+#endif // UNIBREAK_VERSION >= 0x0600
+
+lChar32 lb_char_sub_func_polish(struct LineBreakContext* lbpCtx, const lChar32* text, int pos, int next_usable) {
+    // https://github.com/koreader/koreader/issues/5645#issuecomment-559193057
+    // Letters aiouwzAIOUWS are prepositions that should not be left at the
+    // end of a line.
+    // Make them behave (for libunibreak) just like a opening paren (which
+    // being LBC_OP, will prevent a line break after it, even if followed
+    // by a space).
+    if (pos >= 1 && text[pos - 1] == ' ') {
+        switch (text[pos]) {
+            case 'A':
+            case 'I':
+            case 'O':
+            case 'U':
+            case 'W':
+            case 'Z': // Meaning in english:
+            case 'a': // and
+            case 'i': // and
+            case 'o': // about
+            case 'u': // at
+            case 'w': // in
+            case 'z': // with
+                return '(';
+                break;
+            default:
+                break;
+        }
+    }
+    return text[pos];
+}
+
+lChar32 lb_char_sub_func_czech_slovak(struct LineBreakContext* lbpCtx, const lChar32* text, int pos, int next_usable) {
+    // Same for Czech and Slovak : AIiVvOoUuSsZzKk
+    // https://tex.stackexchange.com/questions/27780/one-letter-word-at-the-end-of-line
+    // https://github.com/michal-h21/luavlna
+    if (pos >= 1 && text[pos - 1] == ' ') {
+        switch (text[pos]) {
+            case 'A':
+            case 'I':
+            case 'K':
+            case 'O':
+            case 'S':
+            case 'U':
+            case 'V':
+            case 'Z':
+            case 'i':
+            case 'k':
+            case 'o':
+            case 's':
+            case 'u':
+            case 'v':
+            case 'z':
+                return '(';
+                break;
+            default:
+                break;
+        }
+    }
+    return text[pos];
+}
+#endif // USE_LIBUNIBREAK == 1
+#endif // 0
+
+// Instantiate a new TextLangCfg with properties adequate to the provided lang_tag
+TextLangCfg::TextLangCfg(lString32 lang_tag) {
+    if (TextLangMan::_no_hyph_method == NULL) {
+        // We need to init static TextLangMan::_no_hyph_method and friends after
+        // HyphMan is set up. Do that here, even if unrelated, as TextLangCfg
+        // creation is called less often that every other methods around here.
+        TextLangMan::_no_hyph_method = HyphMan::getHyphMethodForDictionary(HYPH_DICT_ID_NONE);
+        TextLangMan::_soft_hyphens_method = HyphMan::getHyphMethodForDictionary(HYPH_DICT_ID_SOFTHYPHENS);
+        TextLangMan::_algo_hyph_method = HyphMan::getHyphMethodForDictionary(HYPH_DICT_ID_ALGORITHM);
+    }
+
+    // Keep as our id the provided and non-lowercase'd lang_tag (with possibly bogus #@algorithm)
+    _lang_tag = lang_tag;
+    // Harfbuzz may know more than us about exotic/complex lang tags,
+    // so let it deal the the provided one as-is.
+    lString32 hb_lang_tag = lang_tag;
+    // Lowercase it for our tests
+    lang_tag.lowercase(); // used by langStartsWith()
+
+    // Get hyph method/dictionary from HyphMan::_dictList
+    _hyph_method = HyphMan::getHyphMethodForLang(lang_tag);
+    if (_hyph_method->getId() == HYPH_DICT_ID_NONE) {
+        // Fallback to en-US, as other languages are more likely to get mixed
+        // with english text (it feels better than using @algorithm)
+        _hyph_method = HyphMan::getHyphMethodForDictionary(TEXTLANG_FALLBACK_HYPH_DICT_ID);
+    }
+
+    // Cleanup if we got "en#@something" from legacy HyphMan methods
+    int h_pos = lang_tag.pos("#");
+    if (h_pos > 0) {
+        lang_tag = lang_tag.substr(0, h_pos);
+        hb_lang_tag = hb_lang_tag.substr(0, h_pos); // Also clean the one for HB
+    }
+#ifdef DEBUG_LANG_USAGE
+    printf("TextLangCfg %s created (%s %s)\n", UnicodeToLocal(_lang_tag).c_str(),
+           UnicodeToLocal(lang_tag).c_str(), UnicodeToLocal(_hyph_method->getId()).c_str());
+#endif
+
+    // https://drafts.csswg.org/css-text-3/#script-tagging
+    // We might need to check for the script subpart (optional 2nd
+    // subpart) Lant, Hant, Hrkt... and make some non latin language
+    // with a Lant script behave more like latin languages...
+
+    // Note that Harfbuzz seems to do the right same thing with
+    // either "zh-TW" and "zh-Hant".
+
+    // See for more clever/complex handling of lang tags:
+    // https://android.googlesource.com/platform/frameworks/minikin/+/refs/heads/master/libs/minikin/Locale.cpp
+
+    // We thought about adding a 2nd fallback font per-language, but it feels
+    // a bit wrong to limit this feature to documents with lang tags.
+    // Better to implement a generic font fallback chain independant of language.
+
+    // https://unicode.org/reports/tr14/#Hyphen : in Polish and Portuguese,
+    // a real hyphen at end of line must be duplicated at start of next line.
+    _duplicate_real_hyphen_on_next_line = false;
+
+    // getCssLbCharSub(), possibly called on each glyph, has some different behaviours with 'ja' and 'zh'
+    _is_ja_zh = langStartsWith(lang_tag, "ja") || langStartsWith(lang_tag, "zh");
+
+#if USE_HARFBUZZ == 1
+    _hb_language = hb_language_from_string(UnicodeToLocal(hb_lang_tag).c_str(), -1);
+#endif
+
+#if USE_LIBUNIBREAK == 1
+#if 0
+    // libunibreak per-language LineBreakProperties extensions
+    //
+    // Rules extracted from libunibreak/src/linebreakdef.c, so we can adapt
+    // them and build LineBreakProperties adequately for more languages.
+    // See https://en.wikipedia.org/wiki/Quotation_mark
+    // These are mostly need only for languages that may add a space between
+    // the quote and its content - otherwise, the quote will be part of the
+    // word it sticks to, and break will be allowed on the other side which
+    // probably is a space.
+    // When a language allows the use of unpaired quotes (same quote on both
+    // sides), it seems best to not specify anything.
+    bool has_left_single_quotation_mark_opening = false; // U+2018 ‘
+    bool has_left_single_quotation_mark_closing = false;
+    bool has_right_single_quotation_mark_opening = false; // U+2019 ’
+    bool has_right_single_quotation_mark_closing = false;
+    bool has_right_single_quotation_mark_glue = false;
+    bool has_left_double_quotation_mark_opening = false; // U+201C “
+    bool has_left_double_quotation_mark_closing = false;
+    bool has_right_double_quotation_mark_opening = false; // U+201D ”
+    bool has_right_double_quotation_mark_closing = false;
+    bool has_left_single_angle_quotation_mark_opening = false; // U+2039 ‹
+    bool has_left_single_angle_quotation_mark_closing = false;
+    bool has_right_single_angle_quotation_mark_opening = false; // U+203A ›
+    bool has_right_single_angle_quotation_mark_closing = false;
+    bool has_left_double_angle_quotation_mark_opening = false; // U+00AB «
+    bool has_left_double_angle_quotation_mark_closing = false;
+    bool has_right_double_angle_quotation_mark_opening = false; // U+00BB »
+    bool has_right_double_angle_quotation_mark_closing = false;
+    // Additional rule for treating em-dashes as e.g. "horizontal bar"
+    // This is appropriate for languages that typically have a space at a
+    // breakable side of the dash
+    bool has_em_dash_alphabetic = false; // U+2014 —, U+2E3A ⸺, U+2E3B ⸻
+
+    // Note: these macros use 'lang_tag'.
+    if (langStartsWith(lang_tag, "en")) {              // English
+        has_left_single_quotation_mark_opening = true; // no right..closing in linebreakdef.c
+        has_left_double_quotation_mark_opening = true;
+        has_right_double_quotation_mark_closing = true;
+    } else if (langStartsWith(lang_tag, "fr") || langStartsWith(lang_tag, "es")) { // French, Spanish
+        has_left_single_quotation_mark_opening = true;                             // no right..closing in linebreakdef.c
+        has_left_double_quotation_mark_opening = true;
+        has_right_double_quotation_mark_closing = true;
+        has_left_single_angle_quotation_mark_opening = true;
+        has_right_single_angle_quotation_mark_closing = true;
+        has_left_double_angle_quotation_mark_opening = true;
+        has_right_double_angle_quotation_mark_closing = true;
+        has_em_dash_alphabetic = true;
+    } else if (langStartsWith(lang_tag, "de")) { // German
+        has_left_single_quotation_mark_closing = true;
+        has_right_single_quotation_mark_glue = true;
+        has_left_double_quotation_mark_closing = true;
+        /* Next ones commented out, as non-inverted usage of these
+         * quotation marks can be found in pure "de" text - and
+         * generally, these quotations marks are stuck to their
+         * quoted first or last word and have only a space on the
+         * other side, and so should be fine with just being "QU"
+         * for libunibreak.
+         * See https://github.com/koreader/koreader/issues/6717
+        has_left_single_angle_quotation_mark_closing = true;
+        has_right_single_angle_quotation_mark_opening = true;
+        has_left_double_angle_quotation_mark_closing = true;
+        has_right_double_angle_quotation_mark_opening = true;
+        */
+    } else if (langStartsWith(lang_tag, "ru")) { // Russian
+        has_left_double_quotation_mark_closing = true;
+        has_left_double_angle_quotation_mark_opening = true;
+        has_right_double_angle_quotation_mark_closing = true;
+    } else if (langStartsWith(lang_tag, "zh")) { // Chinese
+        has_left_single_quotation_mark_opening = true;
+        has_right_single_quotation_mark_closing = true;
+        has_left_double_quotation_mark_opening = true;
+        has_right_double_quotation_mark_closing = true;
+    }
+    // Add languages rules here, or reuse previous one with other languages if needed.
+
+    // Set up _lb_props.
+    // Important: the unicode indices must be in strict ascending order (or libunibreak
+    // might abort checking them all)
+    int n = 0;
+    if (has_left_double_angle_quotation_mark_opening)
+        _lb_props[n++] = { 0x00AB, 0x00AB, LBP_OP };
+    if (has_left_double_angle_quotation_mark_closing)
+        _lb_props[n++] = { 0x00AB, 0x00AB, LBP_CL };
+    // Soft-Hyphens are handled by Hyphman hyphenate(), have them handled as Zero-Width-Joiner by
+    // libunibreak so they don't allow any break and don't prevent hyphenate() to handle them correctly.
+    _lb_props[n++] = { 0x00AD, 0x00AD, LBP_ZWJ };
+    if (has_right_double_angle_quotation_mark_opening)
+        _lb_props[n++] = { 0x00BB, 0x00BB, LBP_OP };
+    if (has_right_double_angle_quotation_mark_closing)
+        _lb_props[n++] = { 0x00BB, 0x00BB, LBP_CL };
+    if (has_em_dash_alphabetic)
+        _lb_props[n++] = { 0x2014, 0x2014, LBP_AL };
+    if (has_left_single_quotation_mark_opening)
+        _lb_props[n++] = { 0x2018, 0x2018, LBP_OP };
+    if (has_left_single_quotation_mark_closing)
+        _lb_props[n++] = { 0x2018, 0x2018, LBP_CL };
+    if (has_right_single_quotation_mark_opening)
+        _lb_props[n++] = { 0x2019, 0x2019, LBP_OP };
+    if (has_right_single_quotation_mark_closing)
+        _lb_props[n++] = { 0x2019, 0x2019, LBP_CL };
+    if (has_right_single_quotation_mark_glue)
+        _lb_props[n++] = { 0x2019, 0x2019, LBP_GL };
+    if (has_left_double_quotation_mark_opening)
+        _lb_props[n++] = { 0x201C, 0x201C, LBP_OP };
+    if (has_left_double_quotation_mark_closing)
+        _lb_props[n++] = { 0x201C, 0x201C, LBP_CL };
+    if (has_right_double_quotation_mark_opening)
+        _lb_props[n++] = { 0x201D, 0x201D, LBP_OP };
+    if (has_right_double_quotation_mark_closing)
+        _lb_props[n++] = { 0x201D, 0x201D, LBP_CL };
+    if (has_left_single_angle_quotation_mark_opening)
+        _lb_props[n++] = { 0x2039, 0x2039, LBP_OP };
+    if (has_left_single_angle_quotation_mark_closing)
+        _lb_props[n++] = { 0x2039, 0x2039, LBP_CL };
+    if (has_right_single_angle_quotation_mark_opening)
+        _lb_props[n++] = { 0x203A, 0x203A, LBP_OP };
+    if (has_right_single_angle_quotation_mark_closing)
+        _lb_props[n++] = { 0x203A, 0x203A, LBP_CL };
+    if (has_em_dash_alphabetic)
+        _lb_props[n++] = { 0x2E3A, 0x2E3B, LBP_AL };
+    // End of list
+    _lb_props[n++] = { 0, 0, LBP_Undefined };
+    // When adding properties, be sure combinations for all languages
+    // do fit in _lb_props[MAX_NB_LB_PROPS_ITEMS] (MAX_NB_LB_PROPS_ITEMS
+    // is defined in textlang.h, currently at 20).
+    // Done with libunibreak per-language LineBreakProperties extensions
+
+    // Other line breaking and text layout tweaks
+    _lb_char_sub_func = NULL;
+#if UNIBREAK_VERSION >= 0x0600
+    if (langStartsWith(lang_tag, "en")) { // English
+        _lb_char_sub_func = &lb_char_sub_func_english;
+    } else
+#endif
+            if (langStartsWith(lang_tag, "pl")) { // Polish
+        _lb_char_sub_func = &lb_char_sub_func_polish;
+        _duplicate_real_hyphen_on_next_line = true;
+    } else if (langStartsWith(lang_tag, "cs") || langStartsWith(lang_tag, "sk")) { // Czech, Slovak
+        _lb_char_sub_func = &lb_char_sub_func_czech_slovak;
+    } else if (langStartsWith(lang_tag, "pt") || langStartsWith(lang_tag, "sr")) { // Portuguese, Serbian
+        _duplicate_real_hyphen_on_next_line = true;
+    }
+#else
+    if (langStartsWith(lang_tag, "pl")) { // Polish
+        _duplicate_real_hyphen_on_next_line = true;
+    } else if (langStartsWith(lang_tag, "pt") || langStartsWith(lang_tag, "sr")) { // Portuguese, Serbian
+        _duplicate_real_hyphen_on_next_line = true;
+    }
+#endif // USE_LIBUNIBREAK == 1
+#endif // 0
+
+    // Language default opening and closing quotes, for CSS
+    //   "q::before { content: open-quote }" and
+    //   "q::after  { content: close-quote }"
+    const quotes_spec* quotes = &_quotes_spec_default;
+    for (int i = 0; _quotes_spec_table[i].lang_tag != NULL; i++) {
+        if (langStartsWith(lang_tag, _quotes_spec_table[i].lang_tag)) {
+            quotes = &_quotes_spec_table[i];
+            break;
+        }
+    }
+    // Avoid a wrap after/before an opening/close quote.
+    const lChar32* quote_joiner = U"\x2060";
+    // (Zero width, equivalent to deprecated ZERO WIDTH NO-BREAK SPACE)
+    // We might want with some languages to use a non-breaking thin space instead.
+
+    _open_quote1 << quotes->open_quote_level_1 << quote_joiner;
+    _close_quote1 << quote_joiner << quotes->close_quote_level_1;
+    _open_quote2 << quotes->open_quote_level_2 << quote_joiner;
+    _close_quote2 << quote_joiner << quotes->close_quote_level_2;
+
+    resetCounters();
+}
+
+TextLangCfg::~TextLangCfg() {
+    // NOTE: _hyph_method may be dangling now, not *quite* sure what it points to,
+    //       and how it relates to HyphMan::uninit & TextLangMan::uninit
+}
+
+void TextLangCfg::resetCounters() {
+    _quote_nesting_level = 0;
+}
+
+#if USE_LIBUNIBREAK == 1
+lString8 TextLangCfg::getLBLang(bool strict) {
+    lString8 lb_lang;
+#if USE_LOCALE_DATA == 1
+    CRLocaleData locale(UnicodeToUtf8(_lang_tag));
+    lb_lang = locale.langPart1();
+    if (lb_lang.empty())
+        lb_lang = locale.langCode();
+#else
+    lb_lang = UnicodeToUtf8(_lang_tag);
+#endif
+    if (strict && !lb_lang.empty())
+        lb_lang += cs8("-strict");
+    return lb_lang;
+}
+
+// (Mostly) non-language specific char substitution to ensure CSS line-break and word-break properties
+//
+// Note: the (hardcoded in many places) default behavior (without these tweaks) in crengine
+// resembles "word-break: break-word; overflow-wrap: break-word", that is: we don't let text
+// overflow their container. So, we don't differentiate "word-break: normal" from "break-word",
+// and we don't handle "overflow-wrap" (normal/break-word/anywhere).
+//
+// Specs:
+//   https://drafts.csswg.org/css-text-3/#word-break-property
+//   https://drafts.csswg.org/css-text-3/#line-break-property
+// Also see:
+//   https://florian.rivoal.net/talks/line-breaking/
+// Rust implementation of UAX#14 and these CSS properties:
+//   https://github.com/makotokato/uax14_rs
+// WebKit:
+//   https://bugs.webkit.org/show_bug.cgi?id=89235
+//   https://trac.webkit.org/changeset/176473/webkit
+//   https://trac.webkit.org/wiki/LineBreakingCSS3Mapping
+// Firefox:
+//   https://bugzilla.mozilla.org/show_bug.cgi?id=1011369
+//   https://bugzilla.mozilla.org/show_bug.cgi?id=1531715
+//   https://hg.mozilla.org/integration/autoland/rev/436e3199c386
+//   https://hg.mozilla.org/releases/mozilla-esr78/file/tip/intl/lwbrk/LineBreaker.cpp
+//
+// Most of these implementation handles line breaking themselves, which we do not
+// exactly do here: we just masquerade an original char with another one with
+// different line-breaking properties, before invoking libunibreak pure UAX#14
+// implementation, expecting this to exhibit the wished behaviour.
+// Below, we mostly always use a random LBP_ID (CJK ideographic char) that should
+// break on both sides: this allows breaking on the unbreakable side, but it may
+// change the original LB class behaviour on the other side...
+//
+
+static bool is_cjk_char(lChar32 ch) {
+    lUInt16 ch_props = lGetCharProps(ch);
+    // CJK ideographs
+    if ((ch_props & CH_PROP_CJK_IDEO) != 0)
+        return true;
+    // Japanese Hiragana and Katakana
+    if ((ch >= UNICODE_CJK_HIRAGANA_BEGIN && ch <= UNICODE_CJK_HIRAGANA_END) ||
+        (ch >= UNICODE_CJK_KATAKANA_BEGIN && ch <= UNICODE_CJK_KATAKANA_END))
+        return true;
+    // Korean Hangul syllables and Jamo characters
+    if ((ch >= UNICODE_CJK_HANGUL_SYLLABLES_BEGIN && ch <= UNICODE_CJK_HANGUL_SYLLABLES_END) ||
+        (ch >= UNICODE_CJK_HANGUL_JAMO_BEGIN && ch <= UNICODE_CJK_HANGUL_JAMO_BEGIN) ||
+        (ch >= UNICODE_CJK_HANGUL_JAMO_EXTA_BEGIN && ch <= UNICODE_CJK_HANGUL_JAMO_EXTA_END) ||
+        (ch >= UNICODE_CJK_HANGUL_JAMO_EXTB_BEGIN && ch <= UNICODE_CJK_HANGUL_JAMO_EXTB_END) ||
+        (ch >= UNICODE_CJK_HANGUL_JAMO_COMPAT_BEGIN && ch <= UNICODE_CJK_HANGUL_JAMO_COMPAT_END))
+        return true;
+    // CJK punctuation
+    if ((ch >= UNICODE_CJK_PUNCTUATION_BEGIN && ch <= UNICODE_CJK_PUNCTUATION_END))
+        return true;
+    return false;
+}
+
+static bool is_css_loose_allowed_punctuation(lChar32 ch) {
+    // Characters for which "loose" allowed linebreak
+    switch (ch) {
+        case 0x0025: // %,
+        case 0xFF05: // ％ (percent)
+        case 0x00A5: // ¥,
+        case 0xFFE5: // ￥ (Yen)
+        case 0x0024: // $,
+        case 0xFF04: // ＄ (Dollars)
+        case 0x00A2: // ¢,
+        case 0x00A3: // £
+        case 0x20AC: // €
+        case 0x0023: // #,
+        case 0xFF03: // ＃ (Hash)
+        case 0x0026: // &,
+        case 0xFF06: // ＆ (Ampersand)
+        case 0x0040: // @,
+        case 0xFF20: // ＠ (at)
+                     // Japanese sound extension marks and dashes (allowed in loose mode)
+        case 0x30FC: // ー (Katakana Chōonpu)
+        case UNICODE_EM_DASH:
+        case 0x2015: // ― (Horizontal Bar)
+                     // Kana repetition marks (sometimes categorized as "loose")
+        case 0x305B: // ゞ
+        case 0x309B: // ゛
+        case 0x309C: // ゜
+        case 0x3005: // 々 (Character repetition mark)
+        case 0x301C: // 〜 (Wave dash)
+        case 0xFF5E: // ～ (Fullwidth tilde)
+            return true;
+        default:
+            break;
+    }
+    return false;
+}
+
+void TextLangCfg::postProcessForCSS(const lChar32* text, int len, css_line_break_t css_linebreak, css_word_break_t css_wordbreak, char* brks) {
+    // TODO: Consider whether the value of the `_is_ja_zh` attribute needs to be checked
+    if (len < 2)
+        return;
+    // A short path for return for parameters that do not require post-processing
+    if (css_wb_normal == css_wordbreak &&
+        (css_lb_normal == css_linebreak || css_lb_auto == css_linebreak || css_lb_strict == css_linebreak))
+        return;
+    for (int i = 1; i <= len; i++) {
+        lChar32 prev_ch = text[i - 1];
+        lChar32 ch = text[i];
+        if (brks[i - 1] == LINEBREAK_MUSTBREAK) {
+            // The forced break flag cannot be overridden.
+            continue;
+        }
+        // 1. 'word-break' processing
+        if (css_wb_keep_all == css_wordbreak) {
+            // word-break: keep-all
+            // Prevents line breaks between any CJK characters unless there is a space between them
+            if (is_cjk_char(ch) && is_cjk_char(prev_ch)) {
+                brks[i - 1] = LINEBREAK_NOBREAK;
+                continue;
+            }
+        } else if (css_wb_break_all == css_wordbreak) {
+            // word-break: break-all
+            // Allows line breaking anywhere between CJK characters (this is the default behavior of libunibreak)
+            // Here, we force line breaks for Hangul by implementing `break-all`
+            if (brks[i - 1] == LINEBREAK_NOBREAK) {
+                if ((is_cjk_char(ch) && is_cjk_char(prev_ch)) ||
+                    ((lGetCharProps(ch) & (CH_PROP_ALPHA | CH_PROP_DIGIT)) != 0 && (lGetCharProps(prev_ch) & (CH_PROP_ALPHA | CH_PROP_DIGIT)) != 0)) {
+                    brks[i - 1] = LINEBREAK_ALLOWBREAK;
+                }
+            }
+        } else {
+            // Remaining values of `css_wordbreak` do not require post-processing
+        }
+        // 2. 'line-break' processing
+        if (css_lb_loose == css_linebreak) {
+            // Allows a line break before specific punctuation marks and currency symbols if they are preceded by CJK characters
+            if (brks[i - 1] != LINEBREAK_ALLOWBREAK) {
+                if (is_css_loose_allowed_punctuation(ch) && is_cjk_char(prev_ch)) {
+                    brks[i - 1] = LINEBREAK_ALLOWBREAK;
+                }
+            }
+        } else if (css_lb_anywhere == css_linebreak) {
+            // The condition (brks[i - 1] != LINEBREAK_MUSTBREAK)
+            //  always holds when we have reached this point
+            brks[i - 1] = LINEBREAK_ALLOWBREAK;
+        } else {
+            // `css_lb_strict` has already been processed via libunibreak by passing the "-strict" suffix to the language argument
+            // Remaining values of `css_linebreak` do not require post-processing
+        }
+    }
+}
+
+#endif // USE_LIBUNIBREAK == 1
+
+lString32& TextLangCfg::getOpeningQuote(bool update_level) {
+    if (!update_level)
+        return _open_quote1;
+    _quote_nesting_level++;
+    return (_quote_nesting_level % 2) ? _open_quote1 : _open_quote2;
+}
+
+lString32& TextLangCfg::getClosingQuote(bool update_level) {
+    if (!update_level)
+        return _close_quote1;
+    _quote_nesting_level--;
+    return ((_quote_nesting_level + 1) % 2) ? _close_quote1 : _close_quote2;
+}
+
+int TextLangCfg::getHyphenHangingPercent() {
+    return 70; // 70%
+}
+
+int TextLangCfg::getHangingPercent(bool right_hanging, bool& check_font, const lChar32* text, int pos, int next_usable) {
+    // We get provided with the BiDi re-ordered m_text (so, visually
+    // ordered) and the index of char: if needed, we can look at
+    // previous or next chars for context to decide how much to hang
+    // (i.e. consecutive punctuations).
+
+    // If we ever need to tweak this per language, try to avoid checks
+    // for the lang_tag in here:
+    // - either set bool members to enable or disable some checks and tweaks
+    // - or make this hanging_percent_func_generic, and add dedicated
+    //   functions per language, hanging_percent_func_french, that
+    //   could fallback to calling hanging_percent_func_generic after
+    //   some checks - and have TextLangCfg::getHangingPercent() call
+    //   the dedicated function pointer stored as a member.
+
+    // We might want to prevent any hanging with Chinese and Japanese
+    // as the text might be mostly full-width glyphs, and this might
+    // break the grid. This is less risky if the main font is a CJK
+    // font, but if it is not, punctuation might be picked from the
+    // main non-CJK font and won't be full-width.
+    // Or we could round any value to 0 or 100%  (and/or tweak any
+    // glyph in lvtextfm.cpp so it looks like it is full-width).
+
+    lChar32 ch = text[pos];
+    int ratio = 0;
+
+    // In French, there's usually a space before and after guillemets,
+    // or before a quotation mark. Having them hanging, and then a
+    // space, looks like there's a hole in the margin.
+    // So, for some chars, we'll avoid hanging or reduce the hanging
+    // ratio if the next/prev char is a space char.
+    // This might not happen in other languages, so let's do that
+    // prevention generically. If needed, make that dependant on
+    // a boolean member, set to true if langStartsWith(lang_tag, "fr")
+    bool space_alongside = false;
+    if (right_hanging) {
+        if (pos > 0) {
+            lChar32 prev_ch = text[pos - 1];
+            if (prev_ch == 0x0020 || prev_ch == 0x00A0 || (prev_ch >= 0x2000 && prev_ch <= 0x200A)) {
+                // Normal space, no-break space, and other unicode spaces (except zero-width ones)
+                space_alongside = true;
+            }
+        }
+    } else {
+        if (next_usable > 0) {
+            lChar32 next_ch = text[pos + 1];
+            if (next_ch == 0x0020 || next_ch == 0x00A0 || (next_ch >= 0x2000 && next_ch <= 0x200A)) {
+                // Normal space, no-break space, and other unicode spaces (except zero-width ones)
+                space_alongside = true;
+            }
+        }
+    }
+
+    // For the common punctuations, parens and quotes, we check and
+    // return the same value whether asked for left or right hanging.
+    // Normally, libunibreak has prevented them from happening on
+    // one of the sides - but with RTL text, they may happen on
+    // the other side. Also, some BiDi mirrorable chars "([])" might
+    // be mirrored in the provided *text when not-using HarfBuzz, but
+    // won't be mirrored when using HarfBuzz - so let's handle
+    // all of them no matter the hanging side asked for.
+    // Also, because in some languages, quotation marks and guillemets
+    // are used reverted, we include left and right ones in both sets.
+
+    // Most values taken from the "protusion" section in:
+    // https://source.contextgarden.net/tex/context/base/mkiv/font-imp-quality.lua
+    // https://www.w3.org/Mail/flatten/index?subject=Amending+hanging-punctuation+for+Western+typography&list=www-style
+    // and the microtypography thesis: http://www.pragma-ade.nl/pdftex/thesis.pdf
+    // (screenshot at https://github.com/koreader/koreader/issues/6235#issuecomment-639307634)
+
+    switch (ch) {
+        case 0x0027: // ' single quote
+        case 0x002C: // , comma
+        case 0x002D: // - minus
+        case 0x002E: // . period
+        case 0x0060: // ` back quote
+        // case 0x00AD: // soft hyphen (we don't draw them, so don't handle them)
+        case 0x060C: // ، arabic comma
+        case 0x06D4: // ۔ arabic full stop
+        case 0x2010: // ‐ hyphen
+        case 0x2018: // ‘ left single quotation mark
+        case 0x2019: // ’ right single quotation mark
+        case 0x201A: // ‚ single low-9 quotation mark
+        case 0x201B: // ‛ single high-reversed-9 quotation mark
+            ratio = 70;
+            break;
+        case 0x2039: // ‹ left single guillemet
+        case 0x203A: // › right single guillemet
+            // These are wider than the previous ones, and hanging by 70% with a space
+            // alongside can give a feeling of bad justification. So, hang less.
+            ratio = space_alongside ? 20 : 70;
+            break;
+        case 0x0022: // " double quote
+        case 0x003A: // : colon
+        case 0x003B: // ; semicolon
+        case 0x061B: // ؛ arabic semicolon
+        case 0x201C: // “ left double quotation mark
+        case 0x201D: // ” right double quotation mark
+        case 0x201E: // „ double low-9 quotation mark
+        case 0x201F: // ‟ double high-reversed-9 quotation mark
+            ratio = 50;
+            break;
+        case 0x00AB: // « left guillemet
+        case 0x00BB: // » right guillemet
+            // These are wider than the previous ones, and hanging by 50% with a space
+            // alongside can give a feeling of bad justification. So, hang less.
+            ratio = space_alongside ? 20 : 50;
+            break;
+        case 0x2013: // – endash
+            // Should have enough body inside (with only 30% hanging)
+            ratio = 30;
+            break;
+        case 0x0021: // !
+        case 0x003F: // ?
+        case 0x00A1: // ¡
+        case 0x00BF: // ¿
+        case 0x061F: // ؟
+        case 0x2014: // — emdash
+        case 0x2026: // … ellipsis
+            // These will have enough body inside (with only 20% hanging),
+            // so they shouldn't hurt when space_alongside.
+            ratio = 20;
+            break;
+        case 0x0028: // (
+        case 0x0029: // )
+        case 0x005B: // [
+        case 0x005D: // ]
+        case 0x007B: // {
+        case 0x007D: // }
+            ratio = 5;
+            break;
+        default:
+            break;
+    }
+    if (ratio) {
+        check_font = false;
+        return ratio;
+    }
+    // Other are non punctuation but slight adjustment for some letters,
+    // that might be ignored if the font already include some negative
+    // left side bearing.
+    // The hanging ratio is small, so no need to correct if space_alongside.
+    check_font = true;
+    if (right_hanging) {
+        switch (ch) {
+            case 'A':
+            case 'F':
+            case 'K':
+            case 'L':
+            case 'T':
+            case 'V':
+            case 'W':
+            case 'X':
+            case 'Y':
+            case 'k':
+            case 'r':
+            case 't':
+            case 'v':
+            case 'w':
+            case 'x':
+            case 'y':
+                ratio = 5;
+                break;
+            default:
+                break;
+        }
+    } else { // left hanging
+        switch (ch) {
+            case 'A':
+            case 'J':
+            case 'T':
+            case 'V':
+            case 'W':
+            case 'X':
+            case 'Y':
+            case 'v':
+            case 'w':
+            case 'x':
+            case 'y':
+                ratio = 5;
+                break;
+            default:
+                break;
+        }
+    }
+    return ratio;
+}

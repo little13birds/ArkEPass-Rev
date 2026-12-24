@@ -1,10 +1,18 @@
 #!/bin/sh
 
-[ "$1" = start ] || exit 0
+case "$1" in start|stop) ;; *) exit 0 ;; esac
 [ -r /etc/passport-revision ] || exit 0
 [ -r /proc/device-tree/chosen/passport,board-revision ] || exit 0
 board=$(tr -d '\000' </proc/device-tree/chosen/passport,board-revision)
 [ "$board" = "$(cat /etc/passport-revision)" ] || exit 0
+
+power=/sys/bus/platform/devices/1c22000.i2s/power
+if [ "$1" = stop ]; then
+	if [ -w "$power/control" ]; then
+		echo auto >"$power/control"
+	fi
+	exit 0
+fi
 
 result=0
 for driver in st_lsm6dsx_spi passport-tac5242 sun4i-i2s snd-soc-simple-card; do
@@ -13,4 +21,13 @@ for driver in st_lsm6dsx_spi passport-tac5242 sun4i-i2s snd-soc-simple-card; do
 		result=1
 	fi
 done
+if [ -w "$power/control" ] && /usr/bin/passport-clock >"$power/control" &&
+	[ "$(cat "$power/runtime_status")" = active ]; then
+	echo "Passport I2S: 48000 Hz primed, runtime PM held"
+else
+	echo "Passport I2S: clock hold unavailable, using normal PCM lifecycle" >&2
+	if [ -w "$power/control" ]; then
+		echo auto >"$power/control"
+	fi
+fi
 exit "$result"

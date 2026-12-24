@@ -95,5 +95,10 @@ int main(void)
     settle(&a, upside_down, (vec3_t){0});
     CHECK(quat_rotate(a.rotation, upside_down).z > 9.8f);
     CHECK(quat_rotate(attitude_relative(&a), x).x > 0.999f);
+    CHECK(fabsf(attitude_tilt(a.rotation).z - 180) < 0.01f);
+    CHECK(attitude_tilt(attitude_relative(&a)).z < 0.01f);
+    vec3_t tilt = attitude_tilt((quat_t){0.8660254f, 0.5f, 0, 0});
+    CHECK(fabsf(tilt.y - 60) < 0.01f && fabsf(tilt.z - 60) < 0.01f);
+    CHECK(sensor_to_board(x).y == 1);
     return 0;
 }

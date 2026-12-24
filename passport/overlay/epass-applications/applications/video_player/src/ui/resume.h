@@ -14,14 +14,41 @@ typedef struct {
     char name[256];
 } vp_bookmark_t;
 
+static inline bool vp_valid_relname(const char *name)
+{
+    if (!name || !*name || name[0] == '/' || strpbrk(name, "\r\n"))
+        return false;
+    const char *p = name;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (!len || (len == 1 && p[0] == '.') ||
+            (len == 2 && p[0] == '.' && p[1] == '.'))
+            return false;
+        if (!slash)
+            return true;
+        p = slash + 1;
+    }
+}
+
 static inline bool vp_identify(vp_bookmark_t *b, const char *path)
 {
-    const char *name = strrchr(path, '/');
     struct stat st;
-    if (!name || !name[1])
+    if (!b || !path)
         return false;
-    ++name;
-    if (strlen(name) >= sizeof b->name || strpbrk(name, "\r\n") || stat(path, &st) ||
+    const char *name = NULL;
+#ifdef VIDEO_DIR
+    size_t prefix = sizeof(VIDEO_DIR) - 1;
+    if (!strncmp(path, VIDEO_DIR, prefix) && path[prefix] == '/')
+        name = path + prefix + 1;
+#endif
+    if (!name) {
+        name = strrchr(path, '/');
+        if (!name || !name[1])
+            return false;
+        ++name;
+    }
+    if (strlen(name) >= sizeof b->name || !vp_valid_relname(name) || stat(path, &st) ||
         !S_ISREG(st.st_mode))
         return false;
     *b = (vp_bookmark_t){.bytes = st.st_size, .modified = st.st_mtime};
@@ -59,7 +86,7 @@ static inline bool vp_bookmark_read(const char *file, vp_bookmark_t *out)
     if (!ok)
         return false;
     name[strcspn(name, "\r\n")] = 0;
-    if (!*name || strchr(name, '/') || strlen(name) >= sizeof b.name)
+    if (!*name || strlen(name) >= sizeof b.name || !vp_valid_relname(name))
         return false;
     strcpy(b.name, name);
     *out = b;

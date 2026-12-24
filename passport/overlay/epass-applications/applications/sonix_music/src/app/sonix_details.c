@@ -21,20 +21,64 @@ void populate_details(sonix_app_t *app, const char *file, const sonix_tags_t *ta
     size_t pos = 0;
     text[0] = '\0';
 
+    epass_cue_ref_t ref;
+    bool virtual_track = epass_cue_ref_resolve(file, &ref);
+    const char *media = virtual_track ? ref.audio : file;
+    bool cue_current = !app->recording_session && app->cue &&
+                       !strcmp(app->cue_path, file);
+    bool whole = !virtual_track && (tags->cue_whole || cue_current);
+
     char title[128];
     music_display_title(file, tags, title, sizeof(title));
     append_detail_line(text, sizeof(text), &pos, "标题", title);
+    char buf[128];
+    if (virtual_track || whole) {
+        append_detail_line(text, sizeof(text), &pos, "播放对象",
+                           whole ? "CUE 全轨播放" : "CUE 逻辑分轨");
+        if (cue_current)
+            append_detail_line(text, sizeof(text), &pos, "当前视图",
+                               app->cue_full_view ? "全轨视图" : "单曲视图");
+        if (virtual_track) {
+            snprintf(buf, sizeof buf, "%02u", ref.number);
+            append_detail_line(text, sizeof(text), &pos, "CUE 分轨", buf);
+            unsigned start = epass_cue_ms(ref.start_frame);
+            unsigned end = ref.end_frame ? epass_cue_ms(ref.end_frame) : 0;
+            if (!end && cue_current)
+                end = atomic_load(&app->audio.source_duration_ms);
+            char end_text[32] = "文件末尾";
+            if (end > start)
+                snprintf(end_text, sizeof end_text, "%02u:%02u.%03u",
+                         end / 60000, end / 1000 % 60, end % 1000);
+            snprintf(buf, sizeof buf, "%02u:%02u.%03u – %s",
+                     start / 60000, start / 1000 % 60, start % 1000, end_text);
+            append_detail_line(text, sizeof(text), &pos, "原文件区间", buf);
+            append_detail_line(text, sizeof(text), &pos, "CUE 文件", ref.cue);
+        } else {
+            char cue[1024];
+            if (cue_current) {
+                snprintf(buf, sizeof buf, "%zu", app->cue->count);
+                append_detail_line(text, sizeof(text), &pos, "分轨数量", buf);
+                if (app->cue_chapter < app->cue->count) {
+                    const epass_cue_track_t *track = &app->cue->tracks[app->cue_chapter];
+                    snprintf(buf, sizeof buf, "%02u %.100s", track->number, track->title);
+                    append_detail_line(text, sizeof(text), &pos, "当前分轨", buf);
+                }
+                append_detail_line(text, sizeof(text), &pos, "CUE 文件", app->cue_document);
+            } else if (epass_cue_find_for_audio(file, cue, sizeof cue)) {
+                append_detail_line(text, sizeof(text), &pos, "CUE 文件", cue);
+            }
+        }
+    }
     append_detail_line(text, sizeof(text), &pos, "艺人", tags->artist);
     append_detail_line(text, sizeof(text), &pos, "专辑艺人", tags->album_artist);
     append_detail_line(text, sizeof(text), &pos, "专辑", tags->album);
     append_detail_line(text, sizeof(text), &pos, "流派", tags->genre);
 
-    char buf[96];
     if (tags->year > 0) {
         snprintf(buf, sizeof(buf), "%d", tags->year);
         append_detail_line(text, sizeof(text), &pos, "年份", buf);
     }
-    if (tags->track_number > 0) {
+    if (tags->track_number > 0 && !virtual_track && !whole) {
         snprintf(buf, sizeof(buf), "%d", tags->track_number);
         append_detail_line(text, sizeof(text), &pos, "音轨", buf);
     }
@@ -48,9 +92,12 @@ void populate_details(sonix_app_t *app, const char *file, const sonix_tags_t *ta
     }
 
     char fmt[64], br[32];
-    music_track_format_info(file, duration_sec, fmt, sizeof(fmt), br, sizeof(br));
+    unsigned media_duration = duration_sec;
+    if (virtual_track)
+        media_duration = cue_current ? atomic_load(&app->audio.source_duration_ms) / 1000u : 0;
+    music_track_format_info(media, media_duration, fmt, sizeof(fmt), br, sizeof(br));
     append_detail_line(text, sizeof(text), &pos, "音频格式", fmt);
-    append_detail_line(text, sizeof(text), &pos, "平均码率", br);
+    append_detail_line(text, sizeof(text), &pos, virtual_track ? "原文件平均码率" : "平均码率", br);
 
     if (tags->has_rg) {
         snprintf(buf, sizeof(buf), "%.2f dB (峰值 %.2f)", tags->rg_gain_db, tags->rg_peak);
@@ -58,11 +105,11 @@ void populate_details(sonix_app_t *app, const char *file, const sonix_tags_t *ta
     }
 
     struct stat st;
-    if (stat(file, &st) == 0 && st.st_size > 0) {
+    if (stat(media, &st) == 0 && st.st_size > 0) {
         snprintf(buf, sizeof(buf), "%.1f MB", (double)st.st_size / (1024.0 * 1024.0));
-        append_detail_line(text, sizeof(text), &pos, "文件大小", buf);
+        append_detail_line(text, sizeof(text), &pos, virtual_track ? "原文件大小" : "文件大小", buf);
     }
-    append_detail_line(text, sizeof(text), &pos, "文件路径", file);
+    append_detail_line(text, sizeof(text), &pos, virtual_track ? "原音频文件" : "文件路径", media);
 
     app->details_is_sysinfo = false;
     if (app->details_hdr_label)
@@ -188,8 +235,11 @@ void open_details_for_path(sonix_app_t *app, const char *path)
     char current[1024];
     bool is_current = music_audio_current_path(&app->audio, current, sizeof(current)) &&
                       !strcmp(current, path);
-    populate_details(app, path, &tags,
-                     is_current ? atomic_load(&app->audio.duration) : 0);
+    unsigned duration=is_current ? atomic_load(&app->audio.duration) : 0;
+    epass_cue_ref_t ref;
+    if (!duration && epass_cue_ref_resolve(path,&ref) && ref.end_frame>ref.start_frame)
+        duration=(ref.end_frame-ref.start_frame+74)/75;
+    populate_details(app,path,&tags,duration);
     app->details_return = app->page;
     nav_push_current(app, NULL);
     show_page(app, PAGE_DETAILS);
@@ -208,13 +258,16 @@ void open_details_page(sonix_app_t *app)
 void details_ui(sonix_app_t *app)
 {
     app->details_page = box(lv_screen_active(), 0, 0, app->platform.width,
-                            app->platform.height, 0, 0x000000);
-    lv_obj_t *hdr = box(app->details_page, 0, 0, app->platform.width, sy(app, 58), 0, 0x101010);
-    app->details_hdr_label = label(hdr, app->font_large, 0xffffff, sx(app, 20), sy(app, 12),
-                                   sx(app, 320), sy(app, 36), "歌曲详情");
+                            app->platform.height, 0, EPASS_COL_BG_LIST);
+    lv_obj_t *hdr = box(app->details_page, 0, 0, app->platform.width, sy(app, 48), 0, EPASS_COL_HEADER);
+    app->details_hdr_label = label(hdr, app->font_large, EPASS_COL_TEXT, sx(app, 14), sy(app, 6),
+                                   sx(app, 220), sy(app, 36), "歌曲详情");
+    lv_obj_t *hint = label(hdr, app->font_mini, EPASS_COL_MUTED, sx(app, 236), sy(app, 14),
+                           sx(app, 110), sy(app, 24), "3 / 4 返回");
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_RIGHT, 0);
 
-    app->details_list = box(app->details_page, sx(app, 20), sy(app, 70),
-                            sx(app, 320), sy(app, 554), 0, 0x000000);
+    app->details_list = box(app->details_page, sx(app, 20), sy(app, 62),
+                            sx(app, 320), sy(app, 564), 0, EPASS_COL_BG_LIST);
     lv_obj_add_flag(app->details_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(app->details_list, LV_DIR_VER);
 
@@ -223,7 +276,7 @@ void details_ui(sonix_app_t *app)
     lv_obj_set_width(app->details_text, sx(app, 312));
     lv_label_set_long_mode(app->details_text, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(app->details_text, sy(app, 6), 0);
-    font(app->details_text, app->font_mini, 0xffffff);
+    font(app->details_text, app->font_mini, EPASS_COL_TEXT);
     lv_label_set_text(app->details_text, "");
 
     lv_obj_add_flag(app->details_page, LV_OBJ_FLAG_HIDDEN);

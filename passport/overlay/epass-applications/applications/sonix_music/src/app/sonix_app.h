@@ -7,6 +7,9 @@
 #include "epass_editor.h"
 #include "epass_key_indicator.h"
 #include "epass_nav.h"
+#include "epass_theme.h"
+#include "epass_timeline.h"
+#include "epass_cue.h"
 #include "epass_volume_overlay.h"
 #include "hal_run.h"
 #include "library.h"
@@ -35,13 +38,13 @@ enum {
     QUICK_ITEMS = 8,
     LYRICS_VIEW_LINES = 5,
     LYRIC_CACHE_LINES = LYRICS_VIEW_LINES + 1,
-    ENTER_HOLD_MS = 380,
-    QUICK_HOLD_MS = 1050,
-    BACK_HOLD_MS = 380,
+    ENTER_HOLD_MS = EPASS_KEY_HOLD_MS,
+    QUICK_HOLD_MS = EPASS_QUICK_HOLD_MS,
+    BACK_HOLD_MS = EPASS_KEY_HOLD_MS,
     INITIAL_VOLUME = 10,
     PLAYCOUNT_MIN_MS = 10000,
     HOME_TILES = 8,
-    CATEGORY_TILES = 5,
+    CATEGORY_TILES = 6,
     SETTINGS_ITEMS = 12,
     SEARCH_BTNS = 40,
     SEARCH_MENU_ITEMS = 5,
@@ -75,10 +78,22 @@ typedef enum {
     MENU_NONE = 0,
     MENU_MORE,
     MENU_PLAY_TOOLS,
+    MENU_AB_EDIT,
+    MENU_CUE_MARKS,
+    MENU_RECORDING_TOOLS,
+    MENU_RECORD_MARK_EDIT,
     MENU_QUICK,
     MENU_CONTEXT,
     MENU_SEARCH,
+    MENU_PLAYLIST_PICK,
 } popup_menu_kind_t;
+
+typedef enum {
+    KBD_MODE_SEARCH = 0,
+    KBD_MODE_SAVE_QUEUE,
+    KBD_MODE_RENAME_PLAYLIST,
+    KBD_MODE_NEW_PLAYLIST,
+} kbd_mode_t;
 
 typedef struct {
     page_t page;
@@ -96,6 +111,28 @@ typedef struct {
 } cursor_ctrl_t;
 
 typedef struct {
+    sonix_state_t state_cfg;
+    music_audio_t audio;
+    bool cover_visible;
+    bool lyrics_visible;
+    sonix_vis_mode_t vis_mode;
+    sonix_sleep_timer_t sleep_timer;
+    bool counted_current;
+    pthread_t cfg_thread;
+    pthread_mutex_t cfg_mu;
+    pthread_cond_t cfg_cv;
+    sonix_state_t cfg_pending;
+    unsigned persist_flags;
+    char **persist_queue;
+    unsigned persist_queue_count;
+    char **persist_favs;
+    size_t persist_fav_count;
+    sonix_playcount_t *persist_counts;
+    size_t persist_count_len;
+    bool cfg_ready, cfg_stop;
+    unsigned shown_saved_queue_ver, playback_count_seq;
+    bool session_available;
+    /* Everything below belongs to the foreground UI and is rebuilt on attach. */
     iv_platform_t platform;
     void *partial_buf;
     music_library_t library;
@@ -106,8 +143,6 @@ typedef struct {
     char group_title[128];
     music_group_kind_t group_kind;
 
-    sonix_state_t state_cfg;
-    music_audio_t audio;
     sonix_cover_t cover;
     epass_nav_t nav;
     epass_volume_overlay_t volume;
@@ -165,6 +200,7 @@ typedef struct {
     lv_obj_t *home_status, *home_mini, *home_mini_label;
 
     lv_obj_t *list_rows[LIST_ROWS], *list_names[LIST_ROWS], *list_values[LIST_ROWS];
+    lv_obj_t *list_tags[LIST_ROWS];
     char list_name_cache[LIST_ROWS][128], list_sub_cache[LIST_ROWS][192], list_meta_cache[LIST_ROWS][128],
          list_badge_cache[LIST_ROWS][40], list_val_cache[LIST_ROWS][64];
     uint32_t list_badge_color[LIST_ROWS];
@@ -181,8 +217,17 @@ typedef struct {
              *search_close_btn, *search_close_lines[2];
     lv_point_precise_t search_close_pts[2][2];
     lv_obj_t *search_bksp_btn, *search_clear_btn, *search_scope_btn, *search_keys[36];
+    lv_obj_t *search_scope_lbl;
     char search_query[48];
+    char kbd_text[48];
+    char kbd_target_name[128];
+    kbd_mode_t kbd_mode;
     music_search_scope_t search_scope;
+    char playlist_pick_names[POPUP_MAX_ITEMS][128];
+    size_t playlist_pick_count;
+    size_t playlist_pick_track;
+    size_t playlist_pick_items[EPASS_CUE_MAX], playlist_pick_items_count;
+    size_t context_track_pos;
 
     lv_obj_t *player_cover_area, *player_cover_icon, *player_cover_img, *player_cover_blur_img, *player_cover_vis_img;
     lv_obj_t *lyrics_scrim, *lyrics_box, *lyrics_labels[LYRICS_VIEW_LINES];
@@ -195,11 +240,8 @@ typedef struct {
     } lyric_cache[LYRIC_CACHE_LINES];
     unsigned lyrics_prefetch_step;
     lyrics_t lyrics;
-    bool cover_visible;
-    bool lyrics_visible;
     int shown_lyric_line;
     sonix_vis_t vis;
-    sonix_vis_mode_t vis_mode;
     uint32_t last_vis_ms;
     uint32_t vis_fps_win_ms;
     unsigned vis_fps_frames;
@@ -212,6 +254,22 @@ typedef struct {
     bool seek_dirty;
     epass_adjust_t seek_adjust;
     unsigned seek_preview_ms;
+    epass_timeline_t timeline;
+    bool ab_edit, ab_range, ab_was_paused, ab_auditioned;
+    unsigned seek_duration_ms;
+    int seek_release_key;
+    unsigned ab_a, ab_b, ab_cursor, ab_original, ab_duration, ab_track, ab_queue;
+    unsigned ab_cursor_before, ab_saved_a, ab_saved_b;
+    epass_cue_t *cue;
+    char cue_path[1024], cue_document[1024], cue_media[1024];
+    bool cue_virtual, cue_full_view;
+    bool recording_session, recording_pick_edit, recording_cursor_edit;
+    bool recording_cursor_visible;
+    unsigned recording_mark_selected, recording_cursor_ms, recording_cursor_before;
+    char recording_return[1024];
+    uint32_t cue_marks[EPASS_CUE_MAX];
+    unsigned cue_mark_numbers[EPASS_CUE_MAX];
+    unsigned cue_chapter, cue_menu_page;
     int player_skip_dir;
     uint32_t player_skip_start_ms;
     bool player_skip_fired;
@@ -235,11 +293,17 @@ typedef struct {
     bool scan_modal_startup;
     bool scan_blocking;
     unsigned shown_scan_seq;
+    uint32_t scan_ui_ms;
+    bool scan_was_active;
     char scan_log_lines[4][88];
 
-    lv_obj_t *exit_overlay, *exit_title_lbl, *exit_sub_lbl, *exit_btns[2], *exit_btn_labels[2];
+    lv_obj_t *exit_overlay, *exit_title_lbl, *exit_sub_lbl, *exit_btns[3], *exit_btn_labels[3];
+    unsigned exit_count;
+    bool background_requested;
     bool exit_open;
     bool exit_is_scan_cancel;
+    bool exit_is_delete_playlist;
+    char confirm_playlist_name[128];
     bool key4_down;
     bool key4_stage2_armed;
     bool key4_quick_fired;
@@ -259,19 +323,6 @@ typedef struct {
 
     lv_obj_t *toast;
     uint32_t toast_until;
-    pthread_t cfg_thread;
-    pthread_mutex_t cfg_mu;
-    pthread_cond_t cfg_cv;
-    sonix_state_t cfg_pending;
-    unsigned persist_flags;
-    char **persist_queue;
-    unsigned persist_queue_count;
-    char **persist_favs;
-    size_t persist_fav_count;
-    sonix_playcount_t *persist_counts;
-    size_t persist_count_len;
-    bool cfg_ready, cfg_stop;
-    sonix_sleep_timer_t sleep_timer;
     unsigned shown_sleep_minutes;
 
     page_t page, player_return, details_return;
@@ -286,10 +337,9 @@ typedef struct {
     char shown_track_path[1024];
     unsigned shown_lib_ver;
     uint32_t last_library_ui_ms;
-    unsigned shown_queue_ver, shown_saved_queue_ver;
+    unsigned shown_queue_ver;
     unsigned *queue_slots;
     int shown_state, shown_mode;
-    bool counted_current;
     bool resume_handled;
     bool user_enter_dispatch;
     bool exit_requested;
@@ -415,6 +465,8 @@ void open_scan_modal(sonix_app_t *app, bool startup_initial);
 void close_scan_modal(sonix_app_t *app);
 void update_scan_modal(sonix_app_t *app);
 void exit_ui(sonix_app_t *app);
+bool sonix_foreground_ui_build(sonix_app_t *app);
+void sonix_foreground_ui_release(sonix_app_t *app, bool hardware);
 
 /* Background workers & persistence (sonix_workers.c) */
 void cover_worker_start(sonix_app_t *app);
@@ -455,6 +507,12 @@ void setting_edit_refresh(sonix_app_t *app);
 void setting_edit_step(sonix_app_t *app, int delta, bool clamp_bounds);
 void setting_edit_close(sonix_app_t *app, bool save);
 void update_settings(sonix_app_t *app);
+void transient_open(sonix_app_t *app);
+void transient_close(void);
+void transient_dispose(void);
+void transient_tick(void);
+bool transient_visible(void);
+void transient_key(sonix_app_t *app, hal_key_t key);
 void settings_ui(sonix_app_t *app);
 
 /* Diagnostics & headless snapshot smoke test (sonix_snapshot.c) */

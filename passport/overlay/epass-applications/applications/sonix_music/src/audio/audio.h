@@ -22,12 +22,14 @@ typedef enum {
 
 typedef enum {
     MUSIC_LOADING, MUSIC_PLAYING, MUSIC_PAUSED, MUSIC_FINISHED,
-    MUSIC_BAD_FILE, MUSIC_NO_CARD, MUSIC_PCM_ERROR, MUSIC_SWITCHING,
+    MUSIC_BAD_FILE, MUSIC_NO_CARD, MUSIC_PCM_ERROR, MUSIC_SWITCHING, MUSIC_AUDIO_BUSY,
 } playback_state_t;
 
 typedef struct {
     /* Optional PCM reservation between workers, consumed only after join. */
     bool keep_pcm;
+    int focus_fd;
+    atomic_bool vis_enabled;
     struct pcm *idle_pcm;
     unsigned idle_card, idle_rate, idle_bits, idle_period, idle_count;
     pthread_t worker;
@@ -50,6 +52,7 @@ typedef struct {
     atomic_bool running;
     atomic_bool force_16bit, test_tone, rg_enabled;
     atomic_uint volume, elapsed, elapsed_ms, duration, sample_peak;
+    atomic_uint segment_start_ms, segment_end_ms, source_duration_ms;
     atomic_uint requested_track, current_track, track_seq, pcm_bits, pcm_rate, ring_fill_pct;
     int16_t *vis_ring;
     atomic_uint vis_write_pos;
@@ -93,11 +96,13 @@ bool music_audio_copy_queue(music_audio_t *audio, char ***paths_out, unsigned *c
                             unsigned *index_out);
 bool music_audio_enqueue(music_audio_t *audio, const char *path, bool play_next);
 bool music_audio_play_order_pos(music_audio_t *audio, unsigned position);
+bool music_audio_select_path(music_audio_t *audio,const char *path);
 bool music_audio_move_order_pos(music_audio_t *audio, unsigned position, int direction);
 bool music_audio_remove_order_pos(music_audio_t *audio, unsigned position);
 void music_audio_clear_queue(music_audio_t *audio);
 typedef enum { AB_UNAVAILABLE, AB_MARKED, AB_SHORT, AB_LOOPING, AB_CANCELLED } ab_result_t;
 void music_audio_clear_ab(music_audio_t *audio);
+bool music_audio_set_ab(music_audio_t *audio, unsigned start, unsigned end, unsigned position, bool seek);
 ab_result_t music_audio_mark_ab(music_audio_t *audio);
 bool music_audio_seek(music_audio_t *audio, unsigned seek_ms);
 bool music_audio_next(music_audio_t *audio);
@@ -108,6 +113,7 @@ bool music_audio_current_path(music_audio_t *audio, char *out, size_t size);
 bool music_audio_vis_copy(const music_audio_t *audio, int16_t *lr_out,
                           unsigned max_frames, unsigned *out_frames, unsigned *out_rate);
 bool music_audio_reopen(music_audio_t *audio);
+void music_audio_release_device(music_audio_t *audio);
 void music_audio_stop(music_audio_t *audio);
 int music_audio_probe(const char *path);
 bool music_audio_benchmark(const char *path, unsigned max_seconds,

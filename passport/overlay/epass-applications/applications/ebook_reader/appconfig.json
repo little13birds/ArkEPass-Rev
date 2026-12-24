@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "app_ver": 2,
+  "name": "电子书阅读器",
+  "uuid": "82b8eb41-b7be-44a8-8053-b2620c0be61d",
+  "description": "本地书库、EPUB 阅读、目录、书签、续读和阅读设置。",
+  "icon": "icon.png",
+  "executable": {
+    "file": "ebook_reader-v2"
+  },
+  "type": "fg",
+  "extensions": [".epub", ".txt"],
+  "screens": ["360x640", "480x854", "720x1280"]
+}

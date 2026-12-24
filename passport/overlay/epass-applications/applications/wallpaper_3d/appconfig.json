@@ -1,12 +1,12 @@
 {
   "version": 2,
-  "app_ver": 4,
-  "name": "3D 壁纸",
+  "app_ver": 7,
+  "name": "壁纸管理",
   "uuid": "7b9a43d2-6b2f-4e8d-9d40-2f89f1c3a501",
-  "description": "从 SD 卡 /sd/wallpaper 加载多视角 3D 壁纸，结合六轴 IMU 实时展示裸眼 3D 视差与帧率监控。",
+  "description": "选择桌面壁纸，预览视差效果并调整灵敏度与回正。",
   "icon": "icon.png",
   "executable": {
-    "file": "wallpaper_3d-v4"
+    "file": "wallpaper_3d-v7"
   },
   "type": "fg",
   "screens": ["360x640", "480x854", "720x1280"]

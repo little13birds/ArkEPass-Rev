@@ -40,7 +40,8 @@ typedef struct {
     uint32_t bytes;
 } Header;
 typedef struct {
-    unsigned id, samples, rate;
+    unsigned id, samples, rate, marks;
+    char name[64];
 } Clip;
 typedef struct {
     FILE *file;
@@ -61,7 +62,11 @@ void shutdown_audio(void);
 void start_audio(Operation op, Settings settings, Clip clip);
 void stop_audio(bool discard);
 Meter snapshot(void);
+bool battery_critical(void);
+unsigned mark_recording(void);
+bool next_marker(Clip clip);
 bool card_ready(void);
+const char *storage_last_error(void);
 unsigned recover(void);
 void save_settings(const Settings *settings);
 void load_settings(Settings *settings);
@@ -71,4 +76,15 @@ bool append_file(Writer *writer, const int16_t *data, unsigned n);
 bool finish_file(Writer *writer, bool discard);
 int list_files(Clip **clips);
 bool delete_clip(unsigned id);
+bool delete_clip_file(const Clip *clip);
+bool clip_name_normalize(const char *raw, char *out, size_t cap);
+void clip_display_name(const Clip *clip, char *out, size_t cap);
+void clip_marks_path(const Clip *clip, char *out, size_t cap);
+unsigned count_clip_marks(const Clip *clip);
+unsigned read_clip_marks(const Clip *clip, unsigned *out, unsigned cap);
+bool write_clip_cue(const Clip *clip, const unsigned *ms, unsigned count);
+void discard_clip_cue(const Clip *clip);
+void jump_to_marker(unsigned ms);
+unsigned recording_marks_ms(unsigned *out,unsigned cap);
+bool rename_clip(const Clip *clip, const char *new_raw, char *out_name, size_t out_cap);
 FILE *open_clip(Clip *clip);

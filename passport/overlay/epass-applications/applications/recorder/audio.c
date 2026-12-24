@@ -1,4 +1,6 @@
 #include "recorder.h"
+#include "epass_audio_focus.h"
+#include "epass_storage.h"
 #include "audio.h"
 #include <tinyalsa/asoundlib.h>
 #include <math.h>
@@ -18,6 +20,9 @@ const Settings presets[] = {{{0, 0, 12, 0, 0, 0, 0, 0, 2, 0, 0}},
 atomic_int gain_db, volume = 10, seek_seconds;
 atomic_bool paused;
 static atomic_bool stop, discard, failed, promote;
+static atomic_int marker_seek_ms = -1;
+static unsigned marks[128], mark_count;
+static bool lost_marks;
 static pthread_t worker;
 static bool active;
 static Settings config;
@@ -36,8 +41,9 @@ static Meter playback_meter(void)
     player.volume = volume;
     player.pause = paused;
     int seek = atomic_exchange(&seek_seconds, 0);
-    if (seek) {
-        int64_t target = (int64_t)player.elapsed_ms + 1000LL * seek;
+    int jump = atomic_exchange(&marker_seek_ms, -1);
+    if (seek || jump >= 0) {
+        int64_t target = jump >= 0 ? jump : (int64_t)player.elapsed_ms + 1000LL * seek;
         unsigned end = (uint64_t)source.samples * 1000 / source.rate;
         if (target < 0)
             target = 0;
@@ -93,20 +99,30 @@ Meter snapshot(void)
     return copy;
 }
 
+static char err_copy[96];
 static void fail(const char *message)
 {
     pthread_mutex_lock(&lock);
-    if (!meter.error)
-        meter.error = message;
+    if (!meter.error) {
+        snprintf(err_copy, sizeof err_copy, "%s", message ? message : "录音错误");
+        meter.error = err_copy;
+    }
     pthread_mutex_unlock(&lock);
     failed = true;
 }
 
+static int capture_focus = -1;
+
 static struct pcm *open_capture(unsigned rate)
 {
-    int card = music_codec_card();
-    if (card < 0)
+    capture_focus = epass_audio_acquire();
+    if (capture_focus < 0)
         return NULL;
+    int card = music_codec_card();
+    if (card < 0) {
+        epass_audio_release(&capture_focus);
+        return NULL;
+    }
     for (unsigned count = 8; count >= 4; count /= 2) {
         struct pcm_config cfg = {.channels = 2,
                                  .rate = rate,
@@ -123,6 +139,7 @@ static struct pcm *open_capture(unsigned rate)
             pcm_close(p);
         }
     }
+    epass_audio_release(&capture_focus);
     return NULL;
 }
 
@@ -131,6 +148,7 @@ static void release_input(void)
     if (input_pcm)
         pcm_close(input_pcm);
     input_pcm = NULL;
+    epass_audio_release(&capture_focus);
 }
 
 static void release_player(void)
@@ -157,6 +175,75 @@ void prime_audio(Settings settings)
         reserve_input(rates[settings.value[RATE]]);
 }
 
+unsigned mark_recording(void)
+{
+    unsigned result = 0;
+    pthread_mutex_lock(&lock);
+    if (meter.samples && !meter.done && mark_count < 98) {
+        if (!mark_count || meter.samples > marks[mark_count-1])
+            marks[mark_count++] = meter.samples;
+        result = mark_count;
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
+unsigned recording_marks_ms(unsigned *out,unsigned cap)
+{
+    pthread_mutex_lock(&lock);
+    unsigned n=mark_count<cap ? mark_count : cap;
+    if (!meter.rate) n=0;
+    for (unsigned i=0;i<n;i++) out[i]=(unsigned)((uint64_t)marks[i]*1000/meter.rate);
+    pthread_mutex_unlock(&lock);
+    return n;
+}
+
+/* Markers use capture samples including pre-roll. Translate only after a
+ * segment has closed, outside the PCM thread and without holding the lock. */
+static unsigned save_marks(const Writer *w, unsigned base)
+{
+    unsigned samples[128], count, used=0, ms[128];
+    pthread_mutex_lock(&lock);
+    count=mark_count;
+    memcpy(samples,marks,sizeof(unsigned)*count);
+    pthread_mutex_unlock(&lock);
+    for (unsigned i=0;i<count;i++) {
+        unsigned offset=samples[i]-base;
+        if (samples[i]>base && offset<=w->samples)
+            ms[used++]=(unsigned)((uint64_t)(offset-1)*1000/w->rate);
+    }
+    Clip clip={.id=w->id,.samples=w->samples,.rate=w->rate};
+    if (used && !write_clip_cue(&clip,ms,used)) return 0;
+    return used;
+}
+
+void jump_to_marker(unsigned ms)
+{
+    if (ms<=INT32_MAX) atomic_store(&marker_seek_ms,(int)ms);
+}
+
+bool next_marker(Clip clip)
+{
+    unsigned ms[128],count=read_clip_marks(&clip,ms,128);
+    if (!count) return false;
+    unsigned target=ms[0];
+    for (unsigned i=0;i<count;i++) {
+        if (ms[i]>player.elapsed_ms+100) {target=ms[i];break;}
+    }
+    jump_to_marker(target);
+    return true;
+}
+
+static unsigned marks_ready(unsigned base,unsigned written)
+{
+    pthread_mutex_lock(&lock);
+    unsigned count=0;
+    for (unsigned i=0;i<mark_count;i++)
+        if (marks[i]>base && marks[i]-base<=written) ++count;
+    pthread_mutex_unlock(&lock);
+    return count;
+}
+
 static unsigned split_samples(unsigned rate)
 {
     const int split[] = {0, 10, 30, 60};
@@ -167,9 +254,10 @@ static unsigned split_samples(unsigned rate)
 static void *write_loop(void *arg)
 {
     Writer *w = arg;
+    unsigned segment_start = 0, saved_marks=0;
     unsigned rate = rates[config.value[RATE]], limit = split_samples(rate);
     if (!begin_file(w, rate)) {
-        fail("检查 SD 卡和可用空间");
+        fail(storage_last_error());
         return NULL;
     }
     pthread_mutex_lock(&lock);
@@ -188,8 +276,15 @@ static void *write_loop(void *arg)
         if (n > 8192)
             n = 8192;
         if (w->samples == limit) {
-            if (!finish_file(w, false) || !begin_file(w, rate)) {
+            if (!finish_file(w, false)) {
                 fail("分段保存失败");
+                break;
+            }
+            if (marks_ready(segment_start,w->samples) && !save_marks(w,segment_start)) lost_marks=true;
+            segment_start += w->samples;
+            saved_marks=0;
+            if (!begin_file(w, rate)) {
+                fail(storage_last_error());
                 break;
             }
             pthread_mutex_lock(&lock);
@@ -205,9 +300,21 @@ static void *write_loop(void *arg)
         pthread_mutex_lock(&lock);
         tail += n;
         pthread_mutex_unlock(&lock);
+        unsigned ready=marks_ready(segment_start,w->samples);
+        if (ready>saved_marks) {
+            saved_marks=save_marks(w,segment_start);
+            if (!saved_marks) saved_marks=ready; /* final save retries */
+        }
     }
     if (!finish_file(w, discard))
         fail("保存失败，请检查 SD 卡");
+    else if (discard) {
+        Clip clip={.id=w->id};
+        discard_clip_cue(&clip);
+    } else if (w->samples) {
+        if (marks_ready(segment_start,w->samples) && !save_marks(w,segment_start)) lost_marks=true;
+        if (lost_marks) fail("录音已保存，标记写入失败");
+    }
     return NULL;
 }
 
@@ -383,7 +490,7 @@ static void *audio_loop(void *unused)
     unsigned rate = rates[config.value[RATE]];
     reserve_input(rate);
     if (!input_pcm)
-        fail("采集不可用，检查声卡或采样率");
+        fail(errno == EWOULDBLOCK || errno == EAGAIN ? "音频设备被占用" : "采集不可用，检查声卡或采样率");
     else {
         stream(input_pcm, rate);
         /* Drop the DMA queue, including pre-roll, but retain the codec handle. */
@@ -435,6 +542,9 @@ void start_audio(Operation op, Settings settings, Clip clip)
     input_done = false;
     paused = failed = stop = discard = false;
     seek_seconds = 0;
+    marker_seek_ms = -1;
+    mark_count = 0;
+    lost_marks = false;
     meter = (Meter){.rate = op == PLAY ? clip.rate : (unsigned)rates[settings.value[RATE]],
                     .id = clip.id};
     if (op == PLAY) {

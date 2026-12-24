@@ -1,6 +1,8 @@
+#include "epass_audio_focus.h"
 #include "recorder.h"
 #include "platform.h"
 #include "epass_key_indicator.h"
+#include "epass_dialogs.h"
 #include "epass_editor.h"
 #include "epass_volume_overlay.h"
 #include "epass_widgets.h"
@@ -10,6 +12,15 @@
 #include <unistd.h>
 
 static epass_volume_overlay_t volume_ui;
+static epass_popup_menu_t clip_menu_ui;
+static unsigned playback_marks[128], playback_mark_count, marker_focus;
+static epass_adjust_t marker_hold;
+enum { MARKER_MENU_TAG=7, MARKER_EDIT_TAG=8 };
+static bool marker_enter_down;
+static uint32_t marker_enter_at;
+static epass_confirm_t confirm_ui;
+static epass_details_t details_ui;
+static const lv_font_t *fonts[4];
 static lv_obj_t *dialog, *dialog_title, *dialog_value, *dialog_desc;
 static unsigned volume_get(void *unused)
 {
@@ -24,8 +35,13 @@ static void volume_set(void *unused, unsigned percent)
 }
 static void shared_ui_init(void)
 {
+    int w = lv_display_get_horizontal_resolution(NULL);
+    int h = lv_display_get_vertical_resolution(NULL);
     epass_volume_overlay_init(&volume_ui, volume_get, volume_set, NULL);
-    epass_volume_overlay_place(&volume_ui, lv_display_get_vertical_resolution(NULL) * 178 / 640);
+    epass_volume_overlay_place(&volume_ui, h * 178 / 640);
+    epass_popup_menu_init(&clip_menu_ui, w, h, fonts[1], fonts[0]);
+    epass_confirm_init(&confirm_ui, w, h, fonts[1], fonts[0]);
+    epass_details_init(&details_ui, w, h, fonts[2], fonts[0]);
 }
 
 static epass_editor_t editor;
@@ -35,7 +51,7 @@ static epass_key_indicator_t indicator;
 #ifndef FONT_BODY_PATH
 #define FONT_BODY_PATH "/usr/share/fonts/epass/SourceHanSansSC-Regular.otf"
 #endif
-#define BRIGHTNESS "/sys/class/backlight/backlight/brightness"
+#define PANEL_POWER "/sys/class/backlight/backlight/bl_power"
 enum Page {
     HOME,
     MONITOR,
@@ -47,6 +63,9 @@ enum Page {
     LIBRARY,
     PLAYBACK,
     RESULT,
+    CLIP_MENU,
+    CLIP_INFO,
+    CLIP_RENAME,
     DELETE_CLIP,
     DISCARD,
     ERROR_PAGE
@@ -62,6 +81,11 @@ enum {
 };
 static iv_platform_t platform;
 static volatile sig_atomic_t exiting;
+#ifndef EPASS_SONIX_PATH
+#define EPASS_SONIX_PATH "/app/sonix_music-v23/sonix_music-v23"
+#endif
+static bool route_playback;
+static char handoff_recording[192], self_executable[512];
 static Settings settings;
 static unsigned recovered_count;
 static Clip *clips, chosen;
@@ -71,12 +95,16 @@ static int home_row;
 static int clip_count, selection, library_row;
 static enum Page page, return_page;
 static const char *error_text;
-static bool overlay, asleep, ignore_release, diagnostics;
+static bool overlay, asleep, ignore_release;
 static uint32_t last_key, deadline;
-static int brightness;
+static uint32_t power_check;
 static Meter view;
-static unsigned free_seconds;
-static const lv_font_t *fonts[4];
+static unsigned free_seconds, low_count;
+static uint32_t protect_at, note_at;
+static char mark_note[64];
+static char rename_buf[48];
+static char rename_err[48];
+static const char *const rename_keys = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 static lv_obj_t *screen;
 static int width(int x) { return x * platform.width / 360; }
 static int height(int y) { return y * platform.height / 640; }
@@ -88,7 +116,7 @@ static void stop_signal(int sig)
 
 static bool set_light(int level)
 {
-    FILE *f = fopen(BRIGHTNESS, "w");
+    FILE *f = fopen(PANEL_POWER, "w");
     if (!f)
         return false;
     fprintf(f, "%d\n", level);
@@ -97,7 +125,7 @@ static bool set_light(int level)
 
 static void wake(void)
 {
-    if (asleep && set_light(brightness))
+    if (asleep && set_light(0))
         asleep = false;
 }
 
@@ -108,15 +136,29 @@ static void power_tick(void)
         wake();
         return;
     }
-    if (asleep || lv_tick_elaps(last_key) < (unsigned)timeout * 1000)
+    if (asleep && lv_tick_elaps(power_check) < 250)
         return;
-    last_key = lv_tick_get();
-    FILE *f = fopen(BRIGHTNESS, "r");
-    if (!f)
+    if (!asleep && lv_tick_elaps(last_key) < (unsigned)timeout * 1000)
         return;
-    if (fscanf(f, "%d", &brightness) == 1 && brightness > 0)
-        asleep = set_light(0);
+    power_check = lv_tick_get();
+    FILE *f = fopen(PANEL_POWER, "r");
+    int power;
+    if (!f || fscanf(f, "%d", &power) != 1) {
+        if (f) fclose(f);
+        last_key = power_check;
+        return;
+    }
     fclose(f);
+    if (asleep) {
+        if (power == 0) {
+            asleep = false;
+            last_key = power_check;
+        }
+    } else {
+        last_key = power_check;
+        if (power == 0)
+            asleep = set_light(4);
+    }
 }
 
 static const int main_items[] = {MODE,  RATE, GAIN,      PROCESS_ITEM,
@@ -164,6 +206,12 @@ static int rows(void)
         return clip_count;
     case RESULT:
         return 3;
+    case CLIP_MENU:
+        return 5;
+    case CLIP_INFO:
+        return 1;
+    case CLIP_RENAME:
+        return 40;
     case PLAYBACK:
         return 0;
     case DELETE_CLIP:
@@ -179,6 +227,9 @@ static void go(enum Page next)
     epass_adjust_cancel(&editor.hold);
     epass_key_indicator_clear(&indicator);
     epass_volume_overlay_hide(&volume_ui);
+    epass_popup_menu_close(&clip_menu_ui);
+    epass_confirm_close(&confirm_ui);
+    epass_details_close(&details_ui);
     if (dialog)
         lv_obj_add_flag(dialog, LV_OBJ_FLAG_HIDDEN);
     page = next;
@@ -224,9 +275,12 @@ static void start_record(void)
     free_seconds = remaining(rates[settings.value[RATE]]);
     if (!free_seconds) {
         stop_audio(false);
-        problem("请检查 SD 卡和剩余空间");
+        problem(storage_last_error());
         return;
     }
+    low_count = 0;
+    protect_at = lv_tick_get();
+    mark_note[0] = 0;
     go(LIVE);
     start_audio(RECORD, settings, (Clip){0});
 }
@@ -255,6 +309,7 @@ static void finish(bool drop)
         return;
     }
     chosen = (Clip){.id = result.id};
+    snprintf(chosen.name, sizeof chosen.name, "REC_%04u.wav", result.id);
     FILE *f = open_clip(&chosen);
     if (!f) {
         problem("未找到保存的录音");
@@ -267,6 +322,26 @@ static void finish(bool drop)
 
 static void play(void)
 {
+    if (route_playback) {
+        char name[64];
+        clip_display_name(&chosen,name,sizeof name);
+        int n=snprintf(handoff_recording,sizeof handoff_recording,REC_DIR "/%s",name);
+        if (n>0 && (size_t)n<sizeof handoff_recording && !access(handoff_recording,R_OK)) {
+            shutdown_audio();
+            int lease = epass_audio_acquire();
+            if (lease < 0) {
+                handoff_recording[0] = 0;
+                problem("音频设备被占用");
+                return;
+            }
+            epass_audio_release(&lease);
+            exiting=1;
+            return;
+        }
+        handoff_recording[0]=0;
+    }
+    playback_mark_count=read_clip_marks(&chosen,playback_marks,128);
+    epass_adjust_cancel(&marker_hold);
     go(PLAYBACK);
     start_audio(PLAY, settings, chosen);
 }
@@ -370,6 +445,250 @@ static void handle_settings(int k)
         edit_open(item);
 }
 
+static bool modal_open(void)
+{
+    return overlay || volume_ui.visible || clip_menu_ui.visible ||
+           confirm_ui.visible || details_ui.visible;
+}
+
+static bool volume_allowed(void)
+{
+    return !modal_open() &&
+           (page == HOME || page == LIBRARY || page == MONITOR || page == LIVE ||
+            page == PLAYBACK || page == SETTINGS || page == PROCESSING || page == MORE);
+}
+
+static bool hold_allowed(int k)
+{
+    if (k < 2)
+        return overlay || rows() || page == PLAYBACK;
+    if (k == 2)
+        return !modal_open() &&
+               ((page == HOME && !selection) ||
+                ((page == MONITOR || page == LIVE) && !automatic()) ||
+                (page == LIVE && selection == RECORD_KEY) || page == PLAYBACK ||
+                (page == LIBRARY && clip_count > 0) || page == CLIP_RENAME);
+    if (k == 3)
+        return volume_allowed();
+    return false;
+}
+
+static void duration(char *s, unsigned sec);
+
+static void open_clip_menu_popup(void)
+{
+    static const char *const opts[] = {"试听录音", "文件详情", "重命名", "删除录音", "返回"};
+    char name[64], clock[32], info[96];
+    clip_display_name(&chosen, name, sizeof name);
+    duration(clock, chosen.rate ? chosen.samples / chosen.rate : 0);
+    snprintf(info, sizeof info, "%s  ·  %u KB  ·  %u 标记",
+             clock, (chosen.samples * 2 + 44) / 1024, chosen.marks);
+    epass_key_indicator_clear(&indicator);
+    epass_popup_menu_open(&clip_menu_ui, name, info, opts, 5, 0, (1 << 3), 0);
+}
+
+static void open_delete_confirm_popup(void)
+{
+    char name[64], clock[32], info[128];
+    clip_display_name(&chosen, name, sizeof name);
+    duration(clock, chosen.rate ? chosen.samples / chosen.rate : 0);
+    snprintf(info, sizeof info, "%s · %s · %u KB", name, clock, (chosen.samples * 2 + 44) / 1024);
+    epass_key_indicator_clear(&indicator);
+    epass_confirm_open(&confirm_ui, "删除这段录音？", info, "取消", "确认删除", true, 0, 1);
+}
+
+static void open_clip_rename_page(void)
+{
+    char cur[64];
+    clip_display_name(&chosen, cur, sizeof cur);
+    char *dot = strrchr(cur, '.');
+    size_t slen = dot ? (size_t)(dot - cur) : strlen(cur);
+    bool ascii = slen > 0 && slen < sizeof rename_buf;
+    for (size_t i = 0; ascii && i < slen; ++i) {
+        unsigned char ch = (unsigned char)cur[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
+            ascii = false;
+    }
+    if (ascii)
+        snprintf(rename_buf, sizeof rename_buf, "%.*s", (int)slen, cur);
+    else
+        rename_buf[0] = '\0';
+    rename_err[0] = '\0';
+    go(CLIP_RENAME);
+}
+
+static void open_clip_info_details(void)
+{
+    chosen.marks = count_clip_marks(&chosen);
+    char name[64], clock[32], text[512];
+    clip_display_name(&chosen, name, sizeof name);
+    duration(clock, chosen.rate ? chosen.samples / chosen.rate : 0);
+    unsigned bytes = chosen.samples * 2u + 44u;
+    snprintf(text, sizeof text,
+             "文件名:  %s\n"
+             "时长:  %s\n"
+             "采样率:  %u Hz\n"
+             "格式:  16 bit 单声道 PCM (WAV)\n"
+             "文件大小:  %u 字节 (%.2f MB)\n"
+             "时间标记:  %u 个\n"
+             "文件路径:  " REC_DIR "/%s",
+             name, clock, chosen.rate, bytes, (double)bytes / 1048576.0, chosen.marks, name);
+    epass_key_indicator_clear(&indicator);
+    epass_details_open(&details_ui, "录音详情", text);
+}
+
+static void handle_clip_menu_result(epass_dialog_result_t res)
+{
+    if (res < EPASS_DIALOG_ITEM_BASE)
+        return;
+    int idx = (int)res - EPASS_DIALOG_ITEM_BASE;
+    if (idx == 0) {
+        return_page = LIBRARY;
+        play();
+    } else if (idx == 1) {
+        open_clip_info_details();
+    } else if (idx == 2) {
+        open_clip_rename_page();
+    } else if (idx == 3) {
+        return_page = LIBRARY;
+        open_delete_confirm_popup();
+    }
+}
+
+static void handle_confirm_result(epass_dialog_result_t res)
+{
+    if (res != EPASS_DIALOG_CONFIRM)
+        return;
+    if (confirm_ui.tag == 1) {
+        if (!delete_clip_file(&chosen))
+            problem("删除失败");
+        else
+            library();
+    } else if (confirm_ui.tag == 2) {
+        finish(true);
+    }
+}
+
+static void marker_menu_refresh(void)
+{
+    unsigned start=marker_focus/3*3;
+    unsigned n=playback_mark_count-start;
+    if (n>3) n=3;
+    char labels[EPASS_POPUP_MAX_ITEMS][52], subtitle[48];
+    const char *options[EPASS_POPUP_MAX_ITEMS];
+    for (unsigned i=0;i<n;i++) {
+        unsigned ms=playback_marks[start+i];
+        snprintf(labels[i],sizeof labels[i],"%02u    %02u:%02u.%02u",
+                 start+i+1,ms/60000,ms/1000%60,ms/10%100);
+        options[i]=labels[i];
+    }
+    snprintf(subtitle,sizeof subtitle,"%u / %u",marker_focus+1,playback_mark_count);
+    epass_popup_menu_open(&clip_menu_ui,"跳转到标记",subtitle,options,n,marker_focus-start,0,MARKER_MENU_TAG);
+    lv_obj_align(clip_menu_ui.card,LV_ALIGN_TOP_MID,0,lv_display_get_vertical_resolution(NULL)*52/640);
+    lv_obj_invalidate(screen);
+}
+
+static void marker_menu_move(int dir)
+{
+    if (!playback_mark_count) return;
+    marker_focus=(unsigned)(((int)marker_focus+dir+(int)playback_mark_count)%(int)playback_mark_count);
+    marker_menu_refresh();
+}
+
+static unsigned marker_play_ms(void)
+{
+    return view.rate ? (unsigned)((uint64_t)view.samples*1000/view.rate) : 0;
+}
+
+static void open_marker_edit(void)
+{
+    const char *opts[]={"添加当前位置标记","移动所选标记到当前位置","删除所选标记","返回"};
+    const char *empty[]={"添加当前位置标记","返回"};
+    epass_popup_menu_open(&clip_menu_ui,"编辑录音标记",NULL,
+                          playback_mark_count ? opts : empty,playback_mark_count ? 4:2,
+                          0,playback_mark_count ? 1<<2 : 0,MARKER_EDIT_TAG);
+    lv_obj_align(clip_menu_ui.card,LV_ALIGN_TOP_MID,0,20);
+}
+
+static bool save_playback_marker(unsigned action)
+{
+    unsigned temp[128], n=playback_mark_count;
+    memcpy(temp,playback_marks,n*sizeof *temp);
+    if (action==2 && n) {
+        memmove(temp+marker_focus,temp+marker_focus+1,(n-marker_focus-1)*sizeof *temp);
+        --n;
+    } else if (action<2) {
+        unsigned ms=marker_play_ms();
+        unsigned end=chosen.rate ? (unsigned)((uint64_t)chosen.samples*1000/chosen.rate) : 0;
+        if (!ms || ms>=end || (action==0 && n>=98)) return false;
+        if (action==1 && n) {
+            memmove(temp+marker_focus,temp+marker_focus+1,(n-marker_focus-1)*sizeof *temp);
+            --n;
+        }
+        unsigned i=0;
+        while (i<n && temp[i]<ms) ++i;
+        if (i<n && temp[i]==ms) return false;
+        memmove(temp+i+1,temp+i,(n-i)*sizeof *temp);
+        temp[i]=ms;++n;
+    } else return false;
+    if (!write_clip_cue(&chosen,temp,n)) return false;
+    playback_mark_count=read_clip_marks(&chosen,playback_marks,128);
+    chosen.marks=playback_mark_count;
+    if (marker_focus>=playback_mark_count) marker_focus=playback_mark_count ? playback_mark_count-1 : 0;
+    return true;
+}
+
+static void open_marker_menu(void)
+{
+    if (!playback_mark_count) {
+        open_marker_edit();
+        return;
+    }
+    unsigned ms=view.rate ? (unsigned)((uint64_t)view.samples*1000/view.rate) : 0;
+    marker_focus=0;
+    for (unsigned i=0;i<playback_mark_count;i++) {
+        if (playback_marks[i]<=ms) marker_focus=i;
+        else break;
+    }
+    epass_adjust_cancel(&marker_hold);
+    marker_enter_down=false;
+    marker_menu_refresh();
+}
+
+static void marker_menu_event(const hal_input_event_t *event)
+{
+    if (event->key==HAL_KEY_1 || event->key==HAL_KEY_2) {
+        int dir=event->key==HAL_KEY_1 ? -1 : 1;
+        if (event->pressed && !event->repeat) {
+            epass_adjust_begin(&marker_hold,dir,lv_tick_get());
+            marker_menu_move(dir);
+        } else if (!event->pressed) epass_adjust_end(&marker_hold,dir,lv_tick_get());
+        return;
+    }
+    if (event->key==HAL_KEY_3) {
+        if (event->pressed && !event->repeat) {
+            marker_enter_down=true;marker_enter_at=lv_tick_get();
+        } else if (!event->pressed && marker_enter_down) {
+            marker_enter_down=false;
+            if (lv_tick_elaps(marker_enter_at)>=EPASS_KEY_HOLD_MS) {
+                epass_adjust_cancel(&marker_hold);open_marker_edit();return;
+            }
+            jump_to_marker(playback_marks[marker_focus]);
+            strcpy(mark_note,"跳转到标记");
+            note_at=lv_tick_get();
+            epass_adjust_cancel(&marker_hold);
+            epass_popup_menu_close(&clip_menu_ui);
+            lv_obj_invalidate(screen);
+        }
+    } else if (event->key==HAL_KEY_4 && event->pressed && !event->repeat) {
+        marker_enter_down=false;
+        epass_adjust_cancel(&marker_hold);
+        epass_popup_menu_close(&clip_menu_ui);
+        lv_obj_invalidate(screen);
+    }
+}
+
 static void handle_key(int k, bool held)
 {
     lv_obj_invalidate(screen);
@@ -381,8 +700,26 @@ static void handle_key(int k, bool held)
             edit_close(k == 2);
         return;
     }
+    if (k == 3 && held) {
+        if (volume_allowed()) {
+            epass_key_indicator_clear(&indicator);
+            epass_volume_overlay_show(&volume_ui);
+        }
+        return;
+    }
     if (page == PLAYBACK && k < 2) {
         atomic_fetch_add(&seek_seconds, direction * 5);
+        return;
+    }
+    if (held && page == LIVE && k == 2 && selection == RECORD_KEY) {
+        unsigned num = mark_recording();
+        if (num) snprintf(mark_note, sizeof mark_note, "已标记  %u", num);
+        else strcpy(mark_note, "暂时无法添加标记");
+        note_at = lv_tick_get();
+        return;
+    }
+    if (held && page == PLAYBACK && k == 2) {
+        open_marker_menu();
         return;
     }
     int n = rows();
@@ -426,13 +763,8 @@ static void handle_key(int k, bool held)
             else
                 finish(false);
         } else if (k == 3) {
-            if (page == LIVE) {
-                if (held)
-                    go(DISCARD);
-                else
-                    finish(false);
-            } else if (held)
-                diagnostics = !diagnostics;
+            if (page == LIVE)
+                finish(false);
             else
                 home();
         }
@@ -453,18 +785,103 @@ static void handle_key(int k, bool held)
         handle_settings(k);
         break;
     case LIBRARY:
-        if (k == 3 && (!held || !clip_count)) {
+        if (k == 3) {
             home();
             break;
         }
-        if (clip_count && k >= 2) {
+        if (clip_count && k == 2) {
             library_row = selection;
             chosen = clips[selection];
             return_page = LIBRARY;
-            if (k == 3)
-                go(DELETE_CLIP);
+            if (held)
+                open_clip_menu_popup();
             else
                 play();
+        }
+        break;
+    case CLIP_MENU:
+        if (k == 3 || (k == 2 && selection == 4)) {
+            library();
+        } else if (k == 2) {
+            if (selection == 0) {
+                return_page = LIBRARY;
+                play();
+            } else if (selection == 1) {
+                chosen.marks = count_clip_marks(&chosen);
+                go(CLIP_INFO);
+            } else if (selection == 2) {
+                char cur[64];
+                clip_display_name(&chosen, cur, sizeof cur);
+                char *dot = strrchr(cur, '.');
+                size_t slen = dot ? (size_t)(dot - cur) : strlen(cur);
+                bool ascii = slen > 0 && slen < sizeof rename_buf;
+                for (size_t i = 0; ascii && i < slen; ++i) {
+                    unsigned char ch = (unsigned char)cur[i];
+                    if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                          (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
+                        ascii = false;
+                }
+                if (ascii)
+                    snprintf(rename_buf, sizeof rename_buf, "%.*s", (int)slen, cur);
+                else
+                    rename_buf[0] = '\0';
+                rename_err[0] = '\0';
+                go(CLIP_RENAME);
+            } else if (selection == 3) {
+                return_page = LIBRARY;
+                go(DELETE_CLIP);
+            }
+        }
+        break;
+    case CLIP_INFO:
+        if (k >= 2) {
+            library();
+            open_clip_menu_popup();
+        }
+        break;
+    case CLIP_RENAME:
+        if (k == 3) {
+            library();
+        } else if (k == 2) {
+            if (held || selection == 39) {
+                char new_name[64];
+                if (!rename_clip(&chosen, rename_buf, new_name, sizeof new_name)) {
+                    snprintf(rename_err, sizeof rename_err, "重命名失败（重名或无效）");
+                    lv_obj_invalidate(screen);
+                } else {
+                    snprintf(chosen.name, sizeof chosen.name, "%s", new_name);
+                    chosen.id = 0;
+                    library();
+                    for (int i = 0; i < clip_count; ++i) {
+                        if (strcmp(clips[i].name, new_name) == 0) {
+                            library_row = i;
+                            selection = i;
+                            break;
+                        }
+                    }
+                    lv_obj_invalidate(screen);
+                }
+            } else if (selection < 36) {
+                size_t len = strlen(rename_buf);
+                if (len + 1 < sizeof rename_buf) {
+                    rename_buf[len] = rename_keys[selection];
+                    rename_buf[len + 1] = '\0';
+                    rename_err[0] = '\0';
+                    lv_obj_invalidate(screen);
+                }
+            } else if (selection == 36) {
+                size_t len = strlen(rename_buf);
+                if (len > 0)
+                    rename_buf[len - 1] = '\0';
+                rename_err[0] = '\0';
+                lv_obj_invalidate(screen);
+            } else if (selection == 37) {
+                rename_buf[0] = '\0';
+                rename_err[0] = '\0';
+                lv_obj_invalidate(screen);
+            } else if (selection == 38) {
+                library();
+            }
         }
         break;
     case RESULT:
@@ -478,7 +895,7 @@ static void handle_key(int k, bool held)
         break;
     case DELETE_CLIP:
         if (k == 2 && selection == 1) {
-            if (!delete_clip(chosen.id))
+            if (!delete_clip_file(&chosen))
                 problem("删除失败");
             else
                 library();
@@ -490,12 +907,8 @@ static void handle_key(int k, bool held)
         }
         break;
     case PLAYBACK:
-        if (k == 2) {
-            if (held)
-                epass_volume_overlay_show(&volume_ui);
-            else
-                paused = !paused;
-        }
+        if (k == 2)
+            paused = !paused;
         if (k == 3) {
             stop_audio(false);
             if (return_page == RESULT)
@@ -515,7 +928,15 @@ static void feedback(const hal_input_event_t *e)
 {
     int k = e->key;
     const char *a = k == 0 ? "上一项" : k == 1 ? "下一项" : k == 2 ? "确认" : "返回", *hold = NULL;
-    if (overlay || volume_ui.visible)
+    if (details_ui.visible)
+        a = k == 0 ? "向上滚动" : k == 1 ? "向下滚动" : "返回";
+    else if (confirm_ui.visible)
+        a = k == 0 ? "左侧选项" : k == 1 ? "右侧选项" : k == 2 ? "确认" : "取消";
+    else if (clip_menu_ui.visible) {
+        a = k == 0 ? "上一项" : k == 1 ? "下一项" : k == 2 ? "确认" : "返回";
+        if (clip_menu_ui.tag==MARKER_MENU_TAG && k==2) hold="编辑标记";
+    }
+    else if (overlay || volume_ui.visible)
         a = k == 0             ? "减小"
             : k == 1           ? "增大"
             : page == PLAYBACK ? "完成"
@@ -526,21 +947,23 @@ static void feedback(const hal_input_event_t *e)
             a = "录音预览";
             hold = "快速录音";
         }
-        if (k == 3)
+        if (k == 3) {
             a = "退出";
+            hold = "调整音量";
+        }
     } else if (page == LIVE || page == MONITOR) {
         if (k == 2) {
             a = selection == RECORD_KEY  ? (page == LIVE ? "停止并保存" : "开始录音")
                 : selection == PAUSE_KEY ? (paused ? "继续" : "暂停")
                                          : (page == LIVE ? "增益" : "设置");
-            if (!automatic())
+            if (page == LIVE && selection == RECORD_KEY)
+                hold = "时间标记";
+            else if (!automatic())
                 hold = "调整增益";
         } else if (k == 3) {
-            if (page == LIVE) {
+            if (page == LIVE)
                 a = "停止并保存";
-                hold = "放弃录音";
-            } else
-                hold = "声道电平";
+            hold = "调整音量";
         }
     } else if (page == PLAYBACK) {
         if (k < 2) {
@@ -549,23 +972,38 @@ static void feedback(const hal_input_event_t *e)
         }
         if (k == 2) {
             a = paused ? "继续" : "暂停";
-            hold = "音量";
+            hold = "选择标记";
         }
+        if (k == 3)
+            hold = "调整音量";
     } else if (page == RESULT && k == 3)
         a = "返回录音";
-    else if (page == SETTINGS && items()[selection] == GAIN && automatic() && k == 2)
-        a = "自动增益已开启";
-    else if (page == LIBRARY && clip_count) {
-        if (k == 2)
+    else if (page == SETTINGS || page == PROCESSING || page == MORE) {
+        if (page == SETTINGS && items()[selection] == GAIN && automatic() && k == 2)
+            a = "自动增益已开启";
+        else if (k == 3)
+            hold = "调整音量";
+    } else if (page == LIBRARY) {
+        if (clip_count && k == 2) {
             a = "试听";
+            hold = "文件操作";
+        }
         if (k == 3)
-            hold = "删除";
+            hold = "调整音量";
+    } else if (page == CLIP_MENU && k == 2)
+        a = "确认";
+    else if (page == CLIP_RENAME) {
+        if (k == 2) {
+            a = selection == 39 ? "保存" : selection == 38 ? "取消" : "输入";
+            hold = "保存";
+        } else if (k == 3)
+            a = "取消";
     } else if (page == COUNTDOWN && k == 3)
         a = "取消";
     if (e->pressed && ((page == COUNTDOWN && k != 3) || (page == ERROR_PAGE && k < 2) ||
                        (page == LIBRARY && !clip_count && k != 3)))
         return;
-    epass_key_indicator_event(&indicator, e, a, hold, 550);
+    epass_key_indicator_event(&indicator, e, a, hold, EPASS_KEY_HOLD_MS);
 }
 
 static void keys(void)
@@ -592,6 +1030,41 @@ static void keys(void)
             down[k] = false;
             continue;
         }
+        if (details_ui.visible) {
+            down[k] = false;
+            if (epass_details_handle_event(&details_ui, &event) == EPASS_DIALOG_CANCEL)
+                open_clip_menu_popup();
+            continue;
+        }
+        if (confirm_ui.visible) {
+            down[k] = false;
+            epass_dialog_result_t r = epass_confirm_handle_event(&confirm_ui, &event);
+            if (r == EPASS_DIALOG_CONFIRM || r == EPASS_DIALOG_CANCEL)
+                handle_confirm_result(r);
+            continue;
+        }
+        if (clip_menu_ui.visible) {
+            down[k] = false;
+            if (clip_menu_ui.tag==MARKER_MENU_TAG) {
+                marker_menu_event(&event);
+                continue;
+            }
+            epass_dialog_result_t r = epass_popup_menu_handle_event(&clip_menu_ui, &event);
+            if (clip_menu_ui.tag==MARKER_EDIT_TAG) {
+                if (r>=EPASS_DIALOG_ITEM_BASE) {
+                    unsigned action=(unsigned)(r-EPASS_DIALOG_ITEM_BASE);
+                    if ((playback_mark_count && action<3) || (!playback_mark_count && !action)) {
+                        bool ok=save_playback_marker(action);
+                        strcpy(mark_note,ok ? "标记已保存" : "标记未修改");
+                        note_at=lv_tick_get();
+                    }
+                }
+                if (r!=EPASS_DIALOG_NONE && r!=EPASS_DIALOG_MOVED && playback_mark_count)
+                    marker_menu_refresh();
+            } else if (r >= EPASS_DIALOG_ITEM_BASE)
+                handle_clip_menu_result(r);
+            continue;
+        }
         if (overlay && page != PLAYBACK) {
             down[k] = false;
             edit_event(&event);
@@ -610,15 +1083,9 @@ static void keys(void)
     if (overlay && epass_editor_tick(&editor, lv_tick_get()) == EPASS_EDIT_CHANGED)
         refresh_dialog();
     for (int k = 0; k < 4; k++) {
-        if (!down[k] || lv_tick_elaps(began[k]) < 550)
+        if (!down[k] || lv_tick_elaps(began[k]) < EPASS_KEY_HOLD_MS)
             continue;
-        if (k < 2 && !(overlay || rows() || page == PLAYBACK))
-            continue;
-        if (k >= 2 &&
-            !(k == 2 &&
-              ((page == HOME && !selection) ||
-               ((page == MONITOR || page == LIVE) && !automatic()) || page == PLAYBACK)) &&
-            !(k == 3 && (page == MONITOR || page == LIVE || page == LIBRARY)))
+        if (!hold_allowed(k))
             continue;
         if (fired[k] && (k >= 2 || lv_tick_elaps(repeat[k]) < 140))
             continue;
@@ -683,6 +1150,21 @@ static void timeline(unsigned ms)
             snprintf(s, sizeof s, "%02d:%02d%s", tick / 600, tick / 10 % 60, tick % 10 ? ".5" : "");
             label(s, x - 36, 202, 72, 0, GRAY, LV_TEXT_ALIGN_CENTER);
         }
+    }
+    unsigned live_marks[98];
+    const unsigned *points=page==PLAYBACK ? playback_marks : live_marks;
+    unsigned count=page==PLAYBACK ? playback_mark_count :
+                   page==LIVE ? recording_marks_ms(live_marks,98) : 0;
+    for (unsigned i=0;i<count;i++) {
+        int64_t x=cursor+((int64_t)points[i]-ms)*150/1000;
+        if (x<0 || x>=360) continue;
+        bool focus=page==PLAYBACK && clip_menu_ui.visible &&
+                   clip_menu_ui.tag==MARKER_MENU_TAG && i==marker_focus;
+        int color=focus ? LIGHT : 0xa6abae;
+        box((int)x,246,2,175,0,color);
+        char marker[12];
+        snprintf(marker,sizeof marker,"%u",i+1);
+        label(marker,(int)x-16,174,32,0,color,LV_TEXT_ALIGN_CENTER);
     }
     box(0, 334, 360, 1, 0, 0x404945);
     for (unsigned i = 0; i < trace->bars && i < 100; i++) {
@@ -815,6 +1297,8 @@ static void draw_recorder(void)
         snprintf(s, sizeof s, "准备就绪  ·  预录 %s", choices[PREROLL][settings.value[PREROLL]]);
         state = s;
     }
+    if (!view.error && !ready && mark_note[0] && lv_tick_elaps(note_at) < 1400)
+        state = mark_note;
     center(state, 88, 1,
            view.error         ? RED
            : warn             ? 0xf1ba5f
@@ -826,11 +1310,7 @@ static void draw_recorder(void)
     center(s, 145, 3, WHITE);
     timeline(ms);
     if (!playing) {
-        if (ready && diagnostics) {
-            snprintf(s, sizeof s, "L  %u     R  %u     %s", view.peak[0], view.peak[1],
-                     choices[CHANNEL][settings.value[CHANNEL]]);
-            center(s, 450, 0, GRAY);
-        } else {
+        {
             unsigned elapsed = ready ? 0 : ms / 1000;
             unsigned left = free_seconds > elapsed ? free_seconds - elapsed : 0;
             unsigned timer = minutes[settings.value[TIMER]] * 60;
@@ -838,7 +1318,7 @@ static void draw_recorder(void)
             if (timed)
                 left = timer > elapsed ? timer - elapsed : 0;
             if (!free_seconds)
-                strcpy(s, "检查 SD 卡");
+                snprintf(s, sizeof s, "%s", storage_last_error());
             else if (left >= 3600)
                 snprintf(s, sizeof s, "%s %u 小时 %02u 分", timed ? "定时剩余" : "可录约",
                          left / 3600, left / 60 % 60);
@@ -879,9 +1359,14 @@ static void draw_list(void)
     box(0, 48, 360, 68, 0, 0x141414);
     if (page == LIBRARY) {
         Clip c = clips[selection];
-        snprintf(info, sizeof info, "REC_%04u.wav", c.id);
+        clip_display_name(&c, info, sizeof info);
         label(info, 18, 68, 324, 1, WHITE, LV_TEXT_ALIGN_LEFT);
-        snprintf(info, sizeof info, "%u Hz  ·  16 bit  ·  %.1f MB", c.rate, c.samples / 524288.0);
+        if (c.marks > 0)
+            snprintf(info, sizeof info, "%u Hz · 16 bit · %.1f MB · %u 标记",
+                     c.rate, (c.samples * 2.0 + 44.0) / 1048576.0, c.marks);
+        else
+            snprintf(info, sizeof info, "%u Hz  ·  16 bit  ·  %.1f MB",
+                     c.rate, (c.samples * 2.0 + 44.0) / 1048576.0);
     } else {
         int id = items()[selection];
         label(names[id], 18, 68, 324, 1, WHITE, LV_TEXT_ALIGN_LEFT);
@@ -898,7 +1383,7 @@ static void draw_list(void)
         int fg = WHITE;
         char left[96], right[96] = "";
         if (page == LIBRARY) {
-            snprintf(left, sizeof left, "REC_%04u.wav", clips[i].id);
+            clip_display_name(&clips[i], left, sizeof left);
             duration(right, clips[i].samples / clips[i].rate);
         } else {
             int id = items()[i];
@@ -958,12 +1443,74 @@ static void draw(lv_event_t *event)
             box(48, y - 21, 264, 42, 8, selection == i ? 0x3584e4 : 0x303437);
             center(options[i], y, 1, WHITE);
         }
+    } else if (page == CLIP_MENU) {
+        static const char *const opts[] = {"试听录音", "文件详情", "重命名", "删除录音", "返回"};
+        clip_display_name(&chosen, s, sizeof s);
+        box(0, 0, 360, 48, 0, 0x101010);
+        label("录音操作", 16, 24, 200, 2, WHITE, LV_TEXT_ALIGN_LEFT);
+        center(s, 118, 1, LIGHT);
+        char clock[32], info[96];
+        duration(clock, chosen.rate ? chosen.samples / chosen.rate : 0);
+        snprintf(info, sizeof info, "%s  ·  %u KB  ·  %u 标记",
+                 clock, (chosen.samples * 2 + 44) / 1024, chosen.marks);
+        center(info, 152, 0, GRAY);
+        for (int i = 0; i < 5; ++i) {
+            int y = 240 + i * 58;
+            if (i == selection)
+                box(28, y - 24, 304, 48, 10, LIGHT);
+            box(30, y - 22, 300, 44, 8, i == selection ? 0x292929 : 0x202020);
+            center(opts[i], y, 1, i == 3 ? RED : WHITE);
+        }
+    } else if (page == CLIP_INFO) {
+        char name[64], clock[32], line[128];
+        clip_display_name(&chosen, name, sizeof name);
+        duration(clock, chosen.rate ? chosen.samples / chosen.rate : 0);
+        box(0, 0, 360, 56, 0, 0x101010);
+        label("录音详情", 18, 28, 320, 2, WHITE, LV_TEXT_ALIGN_LEFT);
+        snprintf(line, sizeof line, "文件名: %s", name);
+        label(line, 20, 110, 320, 1, WHITE, LV_TEXT_ALIGN_LEFT);
+        snprintf(line, sizeof line, "时长: %s", clock);
+        label(line, 20, 158, 320, 0, LIGHT, LV_TEXT_ALIGN_LEFT);
+        snprintf(line, sizeof line, "采样率: %u Hz", chosen.rate);
+        label(line, 20, 198, 320, 0, GRAY, LV_TEXT_ALIGN_LEFT);
+        label("格式: 16 bit 单声道 PCM (WAV)", 20, 238, 320, 0, GRAY, LV_TEXT_ALIGN_LEFT);
+        snprintf(line, sizeof line, "大小: %u 字节 (%.2f MB)",
+                 chosen.samples * 2u + 44u, (chosen.samples * 2.0 + 44.0) / 1048576.0);
+        label(line, 20, 278, 320, 0, GRAY, LV_TEXT_ALIGN_LEFT);
+        snprintf(line, sizeof line, "时间标记: %u 个", chosen.marks);
+        label(line, 20, 318, 320, 0, GRAY, LV_TEXT_ALIGN_LEFT);
+        center("按 3 / 4 返回", 560, 0, GRAY);
+    } else if (page == CLIP_RENAME) {
+        box(0, 0, 360, 56, 0, 0x101010);
+        label("重命名录音", 18, 28, 320, 2, WHITE, LV_TEXT_ALIGN_LEFT);
+        char orig[64];
+        clip_display_name(&chosen, orig, sizeof orig);
+        label(orig, 18, 120, 324, 0, GRAY, LV_TEXT_ALIGN_LEFT);
+        if (rename_err[0])
+            center(rename_err, 368, 0, RED);
+        box(0, 415, 360, 225, 0, 0x242831);
+        box(11, 424, 337, 36, 8, 0x161a22);
+        char disp[64];
+        snprintf(disp, sizeof disp, "%s%s", rename_buf[0] ? rename_buf : "输入新文件名", rename_buf[0] ? "|" : "");
+        label(disp, 24, 442, 312, 1, rename_buf[0] ? WHITE : GRAY, LV_TEXT_ALIGN_LEFT);
+        for (int i = 0; i < 40; ++i) {
+            int col = i % 10, row = i / 10;
+            int x = 11 + col * 34, y = 469 + row * 43;
+            bool foc = (selection == i);
+            box(x, y, 31, 37, 5, foc ? LIGHT : (i == 38 ? 0x465164 : 0x343944));
+            char key[8];
+            if (i < 36)
+                snprintf(key, sizeof key, "%c", rename_keys[i]);
+            else
+                snprintf(key, sizeof key, "%s", i == 36 ? "退" : i == 37 ? "清" : i == 38 ? "关" : "存");
+            label(key, x, y + 18, 31, 0, foc ? 0x14263b : WHITE, LV_TEXT_ALIGN_CENTER);
+        }
     } else if (page == DELETE_CLIP || page == DISCARD) {
         if (page != DISCARD) {
-            snprintf(s, sizeof s, "REC_%04u.wav", chosen.id);
+            clip_display_name(&chosen, s, sizeof s);
             center(s, 146, 2, WHITE);
             char clock[32];
-            duration(clock, chosen.samples / chosen.rate);
+            duration(clock, chosen.rate ? chosen.samples / chosen.rate : 0);
             snprintf(s, sizeof s, "%s  ·  %u Hz  ·  %u KB", clock, chosen.rate,
                      (chosen.samples * 2 + 44) / 1024);
             center(s, 192, 0, GRAY);
@@ -993,6 +1540,17 @@ static void update(void)
     if (page != MONITOR && page != LIVE && page != PLAYBACK && page != DISCARD)
         return;
     Meter latest = snapshot();
+    if (!latest.done && (page == LIVE || page == DISCARD) && lv_tick_elaps(protect_at) >= 2000) {
+        protect_at = lv_tick_get();
+        low_count = battery_critical() ? low_count + 1 : 0;
+        if (low_count >= 3 || remaining(rates[settings.value[RATE]]) <= 3) {
+            if (overlay) edit_close(false);
+            finish(false);
+            if (page == RESULT)
+                problem(low_count >= 3 ? "低电量，录音已保存" : "空间不足，录音已保存");
+            return;
+        }
+    }
     if (latest.done && page != MONITOR) {
         if (page == PLAYBACK) {
             if (latest.error) {
@@ -1020,8 +1578,18 @@ static void update(void)
     view = latest;
 }
 
-int main(void)
+int main(int argc,char **argv)
 {
+    ssize_t self_len=readlink("/proc/self/exe",self_executable,sizeof self_executable-1);
+    if (self_len>0 && (size_t)self_len<sizeof self_executable) {
+        self_executable[self_len]=0;
+        route_playback=access(EPASS_SONIX_PATH,X_OK)==0;
+    }
+    bool return_library=argc>=2 && !strcmp(argv[1],"--library");
+    if (return_library && argc>=3) {
+        long value=strtol(argv[2],NULL,10);
+        volume=(int)(value<0 ? 0 : value>100 ? 100 : value);
+    }
     signal(SIGTERM, stop_signal);
     signal(SIGINT, stop_signal);
     if (!iv_platform_init(&platform))
@@ -1041,12 +1609,18 @@ int main(void)
     epass_key_indicator_init(&indicator, fonts[1], fonts[0]);
     recovered_count = recover();
     load_settings(&settings);
-    home();
-    view = snapshot();
+    if (return_library) library(); else home();
+    view=snapshot();
     while (!exiting) {
         keys();
         update();
         epass_volume_overlay_tick(&volume_ui);
+        if (clip_menu_ui.visible && clip_menu_ui.tag==MARKER_MENU_TAG) {
+            uint32_t held;
+            if (epass_adjust_poll_ex(&marker_hold,lv_tick_get(),150,&held))
+                marker_menu_move(marker_hold.dir);
+        } else epass_popup_menu_tick(&clip_menu_ui);
+        epass_details_tick(&details_ui);
         epass_key_indicator_tick(&indicator);
         power_tick();
         uint32_t delay = lv_timer_handler();
@@ -1056,9 +1630,19 @@ int main(void)
     shutdown_audio();
     save_settings(&settings);
     epass_key_indicator_deinit(&indicator);
+    epass_details_deinit(&details_ui);
+    epass_popup_menu_deinit(&clip_menu_ui);
+    epass_confirm_deinit(&confirm_ui);
     epass_volume_overlay_deinit(&volume_ui);
     if (dialog)
         lv_obj_delete(dialog);
     iv_platform_destroy(&platform);
+    if (handoff_recording[0]) {
+        char value[8];
+        snprintf(value,sizeof value,"%d",(int)volume);
+        execl(EPASS_SONIX_PATH,EPASS_SONIX_PATH,"--recordings",handoff_recording,value,
+              self_executable,(char *)NULL);
+        execl(self_executable,self_executable,"--library",value,(char *)NULL);
+    }
     return 0;
 }

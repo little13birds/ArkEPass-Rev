@@ -1,0 +1,25 @@
+--- a/src/ui_screens/screens/screen_mainmenu.c
++++ b/src/ui_screens/screens/screen_mainmenu.c
+@@ -134,9 +134,7 @@
+         add_style_label_small(o);
+         lv_obj_set_width(o, S(310));
+         lv_label_set_long_mode(o, LV_LABEL_LONG_WRAP);
+-        lv_label_set_text(o, APP_PROJECT_NAME "\n" APP_CREDIT_SHORT
+-            APP_FORK_URL "\n"
+-            "开源设计按原样提供，无担保。");
++        lv_label_set_text(o, APP_PROJECT_NAME "\n改版作者 littlebird");
+     }
+ 
+     return root;
+--- a/src/ui_screens/screens/screen_settings.c
++++ b/src/ui_screens/screens/screen_settings.c
+@@ -90,8 +90,7 @@
+     lv_obj_set_width(credit, S(316));
+     add_style_label_small(credit);
+     lv_label_set_long_mode(credit, LV_LABEL_LONG_WRAP);
+-    lv_label_set_text(credit, APP_PROJECT_NAME "\n" APP_CREDIT_SHORT
+-                      APP_FORK_URL);
++    lv_label_set_text(credit, APP_PROJECT_NAME "\n改版作者 littlebird");
+ 
+     ui_text_button(root, 23, 513, 316, 52, UI_SEM_DANGER, "重置USB模式", on_usb_reset);
+     ui_text_button(root, 23, 574, 316, 51, UI_SEM_DEFAULT, "返回", on_back);

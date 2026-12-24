@@ -52,7 +52,7 @@ static bool history_save(vp_history_t *h)
     return true;
 }
 
-static void history_load(vp_history_t *h, const epass_files_t *files)
+static void history_load(vp_history_t *h)
 {
     FILE *f = fopen(RECENT_FILE, "rb");
     if (!f)
@@ -69,17 +69,12 @@ static void history_load(vp_history_t *h, const epass_files_t *files)
                    &r.duration, &r.width, &r.height, &r.frame_us, &extra) != 6 ||
             !*name || strlen(name) >= sizeof r.id.name || find_seen(h, name) >= 0)
             continue;
-        for (size_t j = 0; j < files->count; j++) {
-            if (strcmp(name, files->names[j]))
-                continue;
-            char path[sizeof(VIDEO_DIR) + 258];
-            snprintf(path, sizeof path, VIDEO_DIR "/%s", files->names[j]);
-            vp_bookmark_t actual;
-            strcpy(r.id.name, name);
-            if (vp_identify(&actual, path) && vp_same_file(&actual, &r.id))
-                h->rec[h->count++] = r;
-            break;
-        }
+        char path[sizeof(VIDEO_DIR) + 258];
+        snprintf(path, sizeof path, VIDEO_DIR "/%s", name);
+        vp_bookmark_t actual;
+        strcpy(r.id.name, name);
+        if (vp_identify(&actual, path) && vp_same_file(&actual, &r.id))
+            h->rec[h->count++] = r;
     }
     fclose(f);
 }

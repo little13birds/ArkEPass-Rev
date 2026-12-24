@@ -10,10 +10,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 add_executable(imu_cube src/main.c src/attitude.c src/sensor.c src/scene.c)
-set_target_properties(imu_cube PROPERTIES OUTPUT_NAME imu_cube-v10)
+set_target_properties(imu_cube PROPERTIES OUTPUT_NAME imu_cube-v11)
 target_compile_features(imu_cube PRIVATE c_std_11)
 target_compile_options(imu_cube PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(imu_cube PRIVATE epass_game)
+target_link_libraries(imu_cube PRIVATE epass_game epass_storage)
 
 install(TARGETS imu_cube DESTINATION imu_cube COMPONENT applications)
 install(FILES appconfig.json icon.png DESTINATION imu_cube COMPONENT applications)

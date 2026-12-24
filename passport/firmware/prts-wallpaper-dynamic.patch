@@ -1,0 +1,91 @@
+--- a/src/render/wallpaper_grid.h
++++ b/src/render/wallpaper_grid.h
+@@ -11,6 +11,7 @@
+ #ifdef EPASS_WALLPAPER_AUDIO
+     char uuid[37];
+     unsigned recenter, sensitivity;
++    unsigned time_frames, timeline_fps;
+ #endif
+ } wallpaper_grid_t;
+ 
+--- a/src/prts/operators.c
++++ b/src/prts/operators.c
+@@ -450,7 +450,8 @@
+         v->view_grid = (wallpaper_grid_t){
+             .columns = asset.grid.columns, .rows = asset.grid.rows, .center = asset.grid.center,
+             .tilt_deg = asset.grid.tilt_deg, .rotated_clockwise = asset.grid.rotated_clockwise,
+-            .recenter = asset.defaults.recenter, .sensitivity = asset.defaults.sensitivity
++            .recenter = asset.defaults.recenter, .sensitivity = asset.defaults.sensitivity,
++            .time_frames = asset.grid.time_frames, .timeline_fps = asset.grid.timeline_fps
+         };
+         strcpy(v->view_grid.uuid, asset.uuid);
+     }
+--- a/src/render/mediaplayer.c
++++ b/src/render/mediaplayer.c
+@@ -36,6 +36,7 @@
+ 
+ #ifdef EPASS_WALLPAPER_AUDIO
+ #include "video_audio.h"
++#include "wp_asset.h"
+ #endif
+ 
+ #define mp_get_now_us get_now_us
+@@ -514,7 +515,9 @@
+ #ifdef EPASS_WALLPAPER_AUDIO
+     bool first_output = true;
+     bool grid_mode = p->grid.columns != 0;
+-    unsigned last_view = UINT32_MAX;
++    unsigned last_sample = UINT32_MAX;
++    uint64_t timeline_start_us = get_mono_us();
++    uint64_t last_timeline_tick = UINT64_MAX;
+     uint64_t next_probe = 0, next_flip = 0;
+     unsigned desired = p->grid.center;
+ #endif
+@@ -556,9 +559,16 @@
+                 }
+                 next_probe = now + 10000;
+             }
+-            if (last_view == desired || now < next_flip) {
++            uint64_t elapsed_ms = (now-timeline_start_us)/1000;
++            uint64_t tick = (elapsed_ms / 1000) * p->grid.timeline_fps +
++                (elapsed_ms % 1000) * p->grid.timeline_fps / 1000;
++            unsigned target = wp_grid_sample_index(desired,p->grid.time_frames,
++                p->grid.timeline_fps,elapsed_ms);
++            bool fresh = last_sample != target &&
++                (!p->grid.time_frames || tick != last_timeline_tick);
++            if (!fresh || now < next_flip) {
+                 uint64_t wake = next_probe;
+-                if (last_view != desired && next_flip < wake)
++                if (fresh && next_flip < wake)
+                     wake = next_flip;
+                 uint64_t elapsed_now = get_mono_us();
+                 if (wake > elapsed_now)
+@@ -566,13 +576,14 @@
+                 continue;
+             }
+             struct h264_slice_hdr hdr;
+-            int rc = mp_decode_au(mp, desired, &hdr);
++            int rc = mp_decode_au(mp, target, &hdr);
+             if (rc == MP_DECODE_SOURCE_LOST)
+                 goto source_lost;
+             if (rc != 0 || !hdr.idr)
+                 goto decode_error;
+             out = h264_dpb_next_output(&p->dpb, true);
+-            last_view = desired;
++            last_sample = target;
++            last_timeline_tick = tick;
+             next_flip = now + 33333; /* At most 30 new views per second. */
+         } else
+ #endif
+@@ -865,8 +876,9 @@
+ #ifdef EPASS_WALLPAPER_AUDIO
+     p->grid = grid ? *grid : (wallpaper_grid_t){0};
+     if (grid) {
+-        if (grid->columns * grid->rows != p->demux.samples_count ||
+-            grid->center >= p->demux.samples_count)
++        unsigned views = wp_grid_sample_count(grid->columns,grid->rows,0);
++        unsigned samples = wp_grid_sample_count(grid->columns,grid->rows,grid->time_frames);
++        if (!samples || samples != p->demux.samples_count || grid->center >= views)
+             goto error;
+         for (unsigned j = 0; j < p->demux.samples_count; ++j) {
+             if (!p->demux.samples[j].sync) {

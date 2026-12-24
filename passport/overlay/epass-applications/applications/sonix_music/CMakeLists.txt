@@ -104,6 +104,7 @@ target_include_directories(epass_playback PUBLIC src/audio PRIVATE
 target_compile_features(epass_playback PRIVATE c_std_11)
 target_compile_options(epass_playback PRIVATE -O2 -ffunction-sections -fdata-sections -Wall -Wextra)
 target_link_libraries(epass_playback PRIVATE
+  epass_storage
   sonix_music_decode
   sonix_music_mad
   sonix_music_tremor
@@ -113,6 +114,8 @@ target_link_libraries(epass_playback PRIVATE
 
 add_executable(sonix_music
   src/app/sonix_main.c
+  src/app/sonix_session.c
+  src/app/sonix_transient.c
   src/app/sonix_nav.c
   src/app/sonix_workers.c
   src/app/sonix_details.c
@@ -130,7 +133,7 @@ add_executable(sonix_music
   src/library/state.c
   src/library/sleep_timer.c
   "${IMAGE_PORT}/platform.c")
-set_target_properties(sonix_music PROPERTIES OUTPUT_NAME sonix_music-v11)
+set_target_properties(sonix_music PROPERTIES OUTPUT_NAME sonix_music-v23)
 target_compile_features(sonix_music PRIVATE c_std_11)
 target_compile_options(sonix_music PRIVATE -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Wpedantic)
 set_source_files_properties(
@@ -159,7 +162,7 @@ target_include_directories(sonix_music PRIVATE
 target_link_libraries(sonix_music PRIVATE
   hal_display
   hal_input
-  epass_nav epass_storage
+  epass_nav epass_storage epass_catalog
   epass_fonts
   epass_playback
   sonix_music_sqlite
@@ -167,8 +170,8 @@ target_link_libraries(sonix_music PRIVATE
   PNG::PNG
   "${TINYALSA_LIBRARY}")
 
-install(TARGETS sonix_music DESTINATION sonix_music-v11 COMPONENT applications)
-install(FILES appconfig.json icon.png font.otf DESTINATION sonix_music-v11 COMPONENT applications)
-install(FILES "${MUSIC_VENDOR}/LICENSE" DESTINATION sonix_music-v11 RENAME miniaudio-LICENSE
+install(TARGETS sonix_music DESTINATION sonix_music-v23 COMPONENT applications)
+install(FILES appconfig.json icon.png font.otf DESTINATION sonix_music-v23 COMPONENT applications)
+install(FILES "${MUSIC_VENDOR}/LICENSE" DESTINATION sonix_music-v23 RENAME miniaudio-LICENSE
   COMPONENT applications)
-install(FILES LICENSE.Sonix LICENSE.font DESTINATION sonix_music-v11 COMPONENT applications)
+install(FILES LICENSE.Sonix LICENSE.font DESTINATION sonix_music-v23 COMPONENT applications)

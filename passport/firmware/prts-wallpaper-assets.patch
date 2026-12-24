@@ -1,0 +1,203 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -270,6 +270,9 @@
+     lvgl
+   )
+   if(PASSPORT_AUDIO_APP_SOURCE AND PASSPORT_FAAD_BUILD)
++    set(wp_source "${PASSPORT_AUDIO_APP_SOURCE}/wallpaper_3d/src/asset")
++    target_sources(${name} PRIVATE "${wp_source}/wp_asset.c")
++    target_include_directories(${name} PRIVATE "${wp_source}" "${CMAKE_CURRENT_SOURCE_DIR}/src/utils")
+     set(audio_source "${PASSPORT_AUDIO_APP_SOURCE}/sonix_music/src/audio")
+     target_sources(${name} PRIVATE
+       src/render/wallpaper_grid.c
+--- a/src/render/wallpaper_grid.h
++++ b/src/render/wallpaper_grid.h
+@@ -8,6 +8,10 @@
+     unsigned center;
+     float tilt_deg;
+     bool rotated_clockwise;
++#ifdef EPASS_WALLPAPER_AUDIO
++    char uuid[37];
++    unsigned recenter, sensitivity;
++#endif
+ } wallpaper_grid_t;
+ 
+ #ifdef EPASS_WALLPAPER_AUDIO
+--- a/src/render/wallpaper_grid.c
++++ b/src/render/wallpaper_grid.c
+@@ -1,6 +1,7 @@
+ #include "render/wallpaper_grid.h"
+ 
+ #include <math.h>
++#include "wp_asset.h"
+ 
+ static vec3_t to_board(vec3_t value)
+ {
+@@ -47,15 +48,13 @@
+     if (!state->attitude.ready)
+         return grid->center;
+ 
+-    /* Match the standalone viewer's lowest automatic recentering speed. */
+-    attitude_recenter_step(&state->attitude, 0.25f, fminf(dt, 0.1f));
++    float speed = wp_recenter_speed(grid->recenter);
++    if (speed > 0) attitude_recenter_step(&state->attitude, speed, fminf(dt, 0.1f));
+     quat_t pose = attitude_relative(&state->attitude);
+     vec3_t eye = quat_rotate(quat_conjugate(pose), (vec3_t){0, 0, 1});
+-    float span = fmaxf(0.05f, sinf(grid->tilt_deg * 0.0174532925f));
+-    float x = (grid->rotated_clockwise ? -eye.y : eye.x) / span;
+-    float y = (grid->rotated_clockwise ? -eye.x : -eye.y) / span;
+-    x = fminf(1.0f, fmaxf(-1.0f, x));
+-    y = fminf(1.0f, fmaxf(-1.0f, y));
++    float x, y;
++    wp_project(eye.x, eye.y, grid->tilt_deg, grid->rotated_clockwise ? 90 : 0,
++               grid->sensitivity, &x, &y);
+     float blend = state->has_filter ? 0.40f : 1.0f;
+     state->filtered_x += blend * (x - state->filtered_x);
+     state->filtered_y += blend * (y - state->filtered_y);
+--- a/src/prts/operators.c
++++ b/src/prts/operators.c
+@@ -1,6 +1,9 @@
+ #include "prts/prts.h"
+ #include "prts/operators.h"
+ #include "utils/cJSON.h"
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "wp_asset.h"
++#endif
+ #include "utils/stb_image.h"
+ #include <stdlib.h>
+ #include <stdio.h>
+@@ -427,6 +430,31 @@
+ 
+ 
+     // ===== loop / intro videos =====
++#ifdef EPASS_WALLPAPER_AUDIO
++    wp_asset_t asset;
++    const char *invalid = wp_parse_package(json, path, &asset);
++    if (invalid) {
++        parse_log_file(prts->parse_log_f, path, (char *)invalid, PARSE_LOG_ERROR);
++        cJSON_Delete(json);
++        return -1;
++    }
++    prts_video_t *v = &operator->loop_video;
++    _Static_assert(sizeof(v->path) >= WP_MEDIA_PATH && sizeof(v->audio_path) >= WP_MEDIA_PATH,
++                   "wallpaper paths must fit");
++    strcpy(v->path, asset.video);
++    strcpy(v->audio_path, asset.audio);
++    v->embedded_audio = asset.embedded;
++    if (asset.missing_audio)
++        parse_log_file(prts->parse_log_f, path, "loop.audio unavailable; silent playback", PARSE_LOG_WARN);
++    if (asset.grid.columns) {
++        v->view_grid = (wallpaper_grid_t){
++            .columns = asset.grid.columns, .rows = asset.grid.rows, .center = asset.grid.center,
++            .tilt_deg = asset.grid.tilt_deg, .rotated_clockwise = asset.grid.rotated_clockwise,
++            .recenter = asset.defaults.recenter, .sensitivity = asset.defaults.sensitivity
++        };
++        strcpy(v->view_grid.uuid, asset.uuid);
++    }
++#else
+     cJSON *loop = cJSON_GetObjectItem(json, "loop");
+     if (!loop || !cJSON_IsObject(loop)) {
+         parse_log_file(prts->parse_log_f, path, "缺少对象 loop", PARSE_LOG_ERROR);
+@@ -446,53 +474,7 @@
+         return -1;
+     }
+ 
+-    /* Missing or invalid optional audio never prevents a wallpaper from loading. */
+-    const cJSON *audio = cJSON_GetObjectItemCaseSensitive(loop, "audio");
+-    operator->loop_video.embedded_audio = cJSON_IsTrue(audio);
+-    if (cJSON_IsObject(audio)) {
+-        const cJSON *entry = cJSON_GetObjectItemCaseSensitive(audio, "file");
+-        const char *file = cJSON_IsString(entry) ? entry->valuestring : NULL;
+-        const char *ext = file ? strrchr(file, '.') : NULL;
+-        if (ext && (strcmp(ext, ".m4a") == 0 || strcmp(ext, ".mp4") == 0) &&
+-            !strchr(file, '/') && !strchr(file, '\\') && file[0] != '.' &&
+-            strlen(path) + 1 + strlen(file) < sizeof(operator->loop_video.audio_path) &&
+-            join_path(operator->loop_video.audio_path,
+-                      sizeof(operator->loop_video.audio_path), path, file) == 0 &&
+-            file_exists_readable(operator->loop_video.audio_path)) {
+-            /* The decoder will validate the AAC track and sample rate. */
+-        } else {
+-            operator->loop_video.audio_path[0] = '\0';
+-            parse_log_file(prts->parse_log_f, path, "loop.audio.file unavailable; keeping the video silent",
+-                           PARSE_LOG_WARN);
+-        }
+-    }
+-
+-    const cJSON *grid = cJSON_GetObjectItemCaseSensitive(loop, "view_grid");
+-    if (cJSON_IsObject(grid)) {
+-        const cJSON *columns = cJSON_GetObjectItemCaseSensitive(grid, "columns");
+-        const cJSON *rows = cJSON_GetObjectItemCaseSensitive(grid, "rows");
+-        const cJSON *center = cJSON_GetObjectItemCaseSensitive(grid, "center");
+-        const cJSON *tilt = cJSON_GetObjectItemCaseSensitive(grid, "tilt_deg");
+-        const cJSON *rotated = cJSON_GetObjectItemCaseSensitive(grid, "rotated_clockwise");
+-        if (!cJSON_IsNumber(columns) || columns->valueint < 2 || columns->valueint > 64 ||
+-            !cJSON_IsNumber(rows) || rows->valueint < 2 || rows->valueint > 64 ||
+-            (cJSON_IsNumber(center) &&
+-             (center->valueint < 0 || center->valueint >= columns->valueint * rows->valueint))) {
+-            parse_log_file(prts->parse_log_f, path, "invalid loop.view_grid", PARSE_LOG_ERROR);
+-            cJSON_Delete(json);
+-            return -1;
+-        }
+-        operator->loop_video.view_grid = (wallpaper_grid_t){
+-            .columns = (unsigned)columns->valueint,
+-            .rows = (unsigned)rows->valueint,
+-            .center = (unsigned)(cJSON_IsNumber(center) ? center->valueint :
+-                         (rows->valueint / 2) * columns->valueint + columns->valueint / 2),
+-            .tilt_deg = cJSON_IsNumber(tilt) && tilt->valuedouble >= 3.0 && tilt->valuedouble <= 75.0
+-                       ? (float)tilt->valuedouble : 20.0f,
+-            .rotated_clockwise = cJSON_IsTrue(rotated),
+-        };
+-    }
+-
++#endif
+     cJSON *intro = cJSON_GetObjectItem(json, "intro");
+     if (!intro || !cJSON_IsObject(intro)) {
+         operator->intro_video.enabled = false;
+@@ -722,8 +704,17 @@
+             break;
+         }
+ 
+-        join_path(path, sizeof(path), dirpath, entry->d_name);
++        if (strlen(sub) >= sizeof(path)) continue;
++        strcpy(path, sub);
+         if (prts_operator_try_load(prts, &prts->operators[prts->operator_count], path, source, prts->operator_count) == 0) {
++            prts_operator_entry_t *added = &prts->operators[prts->operator_count];
++            int i = 0;
++            while (i < prts->operator_count && !uuid_compare(&added->uuid,&prts->operators[i].uuid)) ++i;
++            if (i != prts->operator_count) {
++                parse_log_file(prts->parse_log_f, path, "duplicate wallpaper uuid", PARSE_LOG_WARN);
++                prts_operator_entry_free(added);
++                continue;
++            }
+             prts->operator_count++;
+         }
+         else{
+--- a/src/prts/prts.c
++++ b/src/prts/prts.c
+@@ -86,12 +86,24 @@
+ 
+ extern mediaplayer_t g_mediaplayer;
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "wp_asset.h"
++#endif
+ static int play_wallpaper_video(const prts_video_t *video)
+ {
+ #ifdef EPASS_WALLPAPER_AUDIO
+-    if (video->view_grid.columns)
+-        return mediaplayer_play_wallpaper_grid(&g_mediaplayer, video->path, &video->view_grid,
++    if (video->view_grid.columns) {
++        /* Preferences may have changed in the app after the last library scan.
++         * mp_prepare_and_spawn copies the grid before creating worker threads. */
++        wallpaper_grid_t grid = video->view_grid;
++        wp_options_t p = wp_options_load(grid.uuid, video->path,
++                                         (wp_options_t){grid.recenter, grid.sensitivity, 0});
++        grid.recenter = p.recenter;
++        grid.sensitivity = p.sensitivity;
++        /* Pose-controlled frames have no timeline for embedded audio. */
++        return mediaplayer_play_wallpaper_grid(&g_mediaplayer, video->path, &grid,
+                                                video->audio_path[0] ? video->audio_path : NULL);
++    }
+     if (video->embedded_audio || video->audio_path[0])
+         return mediaplayer_play_wallpaper_audio(&g_mediaplayer, video->path, video->audio_path);
+ #endif

@@ -49,7 +49,9 @@ typedef struct {
 typedef struct {
     char *name;
     bool is_dir;
+    bool cue_group;
     size_t track_index;
+    bool whole_cue;
 } music_browser_entry_t;
 
 typedef struct {
@@ -63,6 +65,7 @@ typedef enum {
     MUSIC_GROUP_ALBUM_ARTIST,
     MUSIC_GROUP_GENRE,
     MUSIC_GROUP_YEAR,
+    MUSIC_GROUP_PLAYLIST,
 } music_group_kind_t;
 
 typedef struct {
@@ -97,6 +100,7 @@ typedef struct {
 } music_search_probe_t;
 
 bool music_library_open(music_library_t *library, const char *directory, const char *initial);
+bool music_library_open_recordings(music_library_t *library,const char *directory);
 bool music_library_begin_async(music_library_t *library, const char *directory);
 bool music_library_begin_async_ex(music_library_t *library, const char *directory, bool force);
 bool music_library_rescan_async(music_library_t *library, const char *directory, bool force);
@@ -112,6 +116,7 @@ bool music_library_copy_track(music_library_t *library, size_t index,
                               char *path_out, size_t path_cap, sonix_tags_t *tags_out);
 ssize_t music_library_find_path(music_library_t *library, const char *path);
 
+ssize_t music_cue_whole_index(music_library_t *library,const char *directory);
 bool music_browser_open(music_library_t *library, const char *directory,
                         music_browser_t *browser);
 void music_browser_close(music_browser_t *browser);
@@ -132,6 +137,23 @@ size_t music_search_count_scope(music_library_t *library, const char *query,
                                 music_search_scope_t scope);
 void music_search_probe_scope(music_library_t *library, const char *query,
                               music_search_scope_t scope, music_search_probe_t *out);
+unsigned music_save_playlist(music_library_t *lib, const music_index_list_t *items);
+bool music_playlist_normalize_name(const char *raw, const char *fallback_ext,
+                                   char *out, size_t out_sz);
+bool music_playlist_next_default_name(music_library_t *lib, char *out, size_t out_sz);
+bool music_playlist_save_named(music_library_t *lib, const music_index_list_t *items,
+                               const char *raw_name, char *saved_out, size_t saved_sz);
+bool music_playlist_create_empty(music_library_t *lib, const char *raw_name,
+                                 char *created_out, size_t created_sz);
+bool music_playlist_rename(music_library_t *lib, const char *old_name,
+                           const char *new_raw, char *renamed_out, size_t renamed_sz);
+bool music_playlist_delete(music_library_t *lib, const char *name);
+bool music_playlist_write(music_library_t *lib, const char *name,
+                          const music_index_list_t *items);
+bool music_playlist_add_track(music_library_t *lib, const char *name, size_t track_index);
+bool music_playlist_add_items(music_library_t *lib,const char *name,const music_index_list_t *items);
+bool music_playlist_remove_at(music_library_t *lib, const char *name, size_t pos);
+bool music_playlist_move_at(music_library_t *lib, const char *name, size_t pos, int dir);
 void music_index_list_close(music_index_list_t *list);
 
 #endif

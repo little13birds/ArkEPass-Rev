@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "sonix_app.h"
+#include "sonix_paths.h"
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -80,8 +81,8 @@ static bool load_real_snapshot_library(sonix_app_t *app, const char *db_path)
 
 void write_profile(sonix_app_t *app)
 {
-    const char *tmp = "/sd/.sonix_music/profile-last.txt.tmp";
-    const char *path = "/sd/.sonix_music/profile-last.txt";
+    const char *tmp = SONIX_DATA_DIR "/profile-last.txt.tmp";
+    const char *path = SONIX_DATA_DIR "/profile-last.txt";
     FILE *file = fopen(tmp, "wb");
     if (!file)
         return;
@@ -135,6 +136,7 @@ int snapshot(const char *page_name, const char *path)
     app.platform.width = 360;
     app.platform.height = 640;
     app.shown_mode = -1;
+    app.playlist_pick_track = SIZE_MAX;
     app.state_cfg.vis_delay_ms = -1;
     lv_init();
     lv_display_t *display = lv_display_create(360, 640);
@@ -267,6 +269,13 @@ int snapshot(const char *page_name, const char *path)
         update_list(&app);
     }
     lv_label_set_text_fmt(app.home_status, "%zu 首歌曲", app.library.count);
+    bool snap_ab = !strcmp(page_name,"ab-editor");
+    bool snap_cue = !strcmp(page_name,"cue-markers");
+    bool snap_cue_single = !strcmp(page_name,"cue-single");
+    bool snap_rec_player=!strcmp(page_name,"recorder-player");
+    bool snap_rec_menu=!strcmp(page_name,"recorder-play-menu");
+    bool snap_rec_edit=!strcmp(page_name,"recorder-marker-edit");
+    bool snap_rec=snap_rec_player || snap_rec_menu || snap_rec_edit;
     bool snap_tools = !strcmp(page_name, "tools-flow");
     bool snap_more = !strcmp(page_name, "more") || snap_tools;
     bool snap_lyrics = !strcmp(page_name, "lyrics-cache");
@@ -283,7 +292,7 @@ int snapshot(const char *page_name, const char *path)
                    snap_search_menu || snap_search_results) ? PAGE_SEARCH :
                   (snap_search_draft_hidden || snap_search_menu_list) ? PAGE_SEARCH :
                   !strcmp(page_name, "details") ? PAGE_DETAILS :
-                  (!strcmp(page_name, "player") || snap_more || snap_quick_menu ||
+                  (!strcmp(page_name, "player") || snap_ab || snap_cue || snap_cue_single || snap_rec || snap_more || snap_quick_menu ||
                    snap_quick_flow || snap_indicator_hold || snap_indicator_done ||
                    snap_indicator_fade || snap_indicator_volume ||
                    snap_indicator_short || snap_lyrics || snap_lyrics_labels) ? PAGE_PLAYER : PAGE_HOME;
@@ -854,7 +863,117 @@ int snapshot(const char *page_name, const char *path)
             }
             app.lyrics = (lyrics_t){0};
         }
-        if (snap_tools) {
+        if (snap_rec) {
+            app.recording_session=true;
+            snprintf(app.state_cfg.dir,sizeof app.state_cfg.dir,"./recording-session-test");
+            state_commit(&app,SONIX_PERSIST_CFG|SONIX_PERSIST_QUEUE|SONIX_PERSIST_COUNTS|SONIX_PERSIST_FAVS);
+            navigation_ok = navigation_ok && access(app.state_cfg.dir,F_OK)!=0;
+            app.audio.active=true;
+            atomic_store(&app.audio.duration,149);
+            atomic_store(&app.audio.segment_end_ms,149000);
+            atomic_store(&app.audio.source_duration_ms,149000);
+            atomic_store(&app.audio.elapsed_ms,42000);
+            atomic_store(&app.audio.pause,true);
+            atomic_store(&app.audio.ab_start_plus_one,0);
+            atomic_store(&app.audio.ab_end_ms,0);
+            app.cue=calloc(1,sizeof *app.cue);
+            if (!app.cue) return 1;
+            app.cue_full_view=true;app.cue->count=4;app.cue_chapter=1;
+            app.cue_marks[0]=0;app.cue_marks[1]=34000;app.cue_marks[2]=71000;app.cue_marks[3]=123000;
+            for (unsigned i=0;i<4;i++) {
+                app.cue->tracks[i].number=i;
+                app.cue_mark_numbers[i]=i;
+                if (i) snprintf(app.cue->tracks[i].title,sizeof app.cue->tracks[i].title,"标记 %u",i);
+                else strcpy(app.cue->tracks[i].title,"录音起点");
+            }
+            lv_label_set_text(app.player_title,"REC_0001.wav");
+            lv_label_set_text(app.player_detail,"录音 · 48 kHz · 16 bit");
+            lv_label_set_text(app.player_time,"00:42");
+            lv_label_set_text(app.player_total,"02:29");
+            lv_bar_set_value(app.player_progress,282,LV_ANIM_OFF);
+            epass_timeline_marks(&app.timeline,app.cue_marks,app.cue_mark_numbers,4,-1);
+            epass_timeline_update(&app.timeline,149000,0,false,false,false,0,0);
+            if (snap_rec_menu || snap_rec_edit) {
+                lv_obj_send_event(app.more_btn,LV_EVENT_CLICKED,NULL);
+                navigation_ok= navigation_ok && app.popup_kind==MENU_RECORDING_TOOLS && app.popup_count==5;
+            }
+            if (snap_rec_edit) {
+                lv_obj_send_event(app.popup_btns[1],LV_EVENT_CLICKED,NULL);
+                navigation_ok= navigation_ok && app.popup_kind==MENU_CUE_MARKS;
+                lv_obj_send_event(app.popup_btns[1],LV_EVENT_CLICKED,NULL);
+                navigation_ok= navigation_ok && app.popup_kind==MENU_RECORD_MARK_EDIT;
+                lv_obj_send_event(app.popup_btns[0],LV_EVENT_CLICKED,NULL);
+                navigation_ok= navigation_ok && app.recording_cursor_edit && app.seek_editing;
+            }
+            app.audio.active=false;
+        } else if (snap_ab || snap_cue || snap_cue_single) {
+            app.audio.active=true;
+            atomic_store(&app.audio.duration,232);
+            atomic_store(&app.audio.elapsed_ms,85000);
+            atomic_store(&app.audio.ab_start_plus_one,32501);
+            atomic_store(&app.audio.ab_end_ms,172000);
+            if (snap_ab) {
+                lv_label_set_text(app.player_time,"01:25");
+                lv_label_set_text(app.player_total,"03:52");
+            }
+            if (snap_cue || snap_cue_single) {
+                app.cue=calloc(1,sizeof *app.cue);
+                if (!app.cue) return 1;
+                const char *fixture=getenv("SONIX_CUE_REAL");
+                bool real=fixture && *fixture && epass_cue_read(fixture,app.cue);
+                if (!real) {
+                    app.cue->count=4;
+                    for (unsigned i=0;i<4;i++) {
+                        app.cue->tracks[i].number=i+1;
+                        app.cue->tracks[i].frame=i*55u*75u;
+                        snprintf(app.cue->tracks[i].title,sizeof app.cue->tracks[i].title,"Track %u",i+1);
+                    }
+                }
+                app.cue_chapter=1;
+                app.cue_full_view=true;
+                app.cue_virtual=snap_cue_single;
+                for (unsigned i=0;i<app.cue->count;i++) {
+                    app.cue_marks[i]=epass_cue_ms(app.cue->tracks[i].frame);
+                    app.cue_mark_numbers[i]=app.cue->tracks[i].number;
+                }
+                atomic_store(&app.audio.source_duration_ms,real ? 1144866 : 232000);
+                if (snap_cue_single) {
+                    atomic_store(&app.audio.segment_start_ms,app.cue_marks[1]);
+                    atomic_store(&app.audio.segment_end_ms,app.cue_marks[2]);
+                    atomic_store(&app.audio.duration,(app.cue_marks[2]-app.cue_marks[1]+999)/1000);
+                    lv_label_set_text(app.player_title,app.cue->tracks[1].title);
+                    lv_label_set_text(app.player_detail,"CUE · 02");
+                    lv_label_set_text(app.player_time,"01:25");
+                    lv_label_set_text(app.player_total,real ? "03:47" : "00:55");
+                } else {
+                    epass_timeline_marks(&app.timeline,app.cue_marks,app.cue_mark_numbers,app.cue->count,1);
+                    epass_timeline_update(&app.timeline,real ? 1144866 : 232000,0,false,false,false,0,0);
+                    lv_label_set_text(app.player_title,app.cue->tracks[1].title);
+                    lv_label_set_text(app.player_detail,app.cue->title);
+                    lv_label_set_text(app.player_time,real ? "04:52" : "01:25");
+                    lv_label_set_text(app.player_total,real ? "19:05" : "03:52");
+                    lv_bar_set_value(app.player_progress,real ? 255 : 369,LV_ANIM_OFF);
+                }
+            }
+            if (snap_cue_single) {
+                unsigned seq=app.audio.track_seq,queue=app.audio.queue_version,pos=app.audio.elapsed_ms;
+                unsigned aa=app.audio.ab_start_plus_one,bb=app.audio.ab_end_ms;
+                open_play_tools(&app);
+                lv_obj_send_event(app.popup_btns[5],LV_EVENT_CLICKED,NULL);
+                navigation_ok= navigation_ok && !app.cue_full_view && app.cue_virtual &&
+                    app.audio.track_seq==seq && app.audio.queue_version==queue &&
+                    app.audio.elapsed_ms==pos && app.audio.ab_start_plus_one==aa && app.audio.ab_end_ms==bb;
+            } else {
+                open_play_tools(&app);
+                lv_obj_send_event(app.popup_btns[snap_ab ? 0 : 4],LV_EVENT_CLICKED,NULL);
+                navigation_ok = navigation_ok && app.popup_kind==(snap_ab ? MENU_AB_EDIT : MENU_CUE_MARKS);
+                if (snap_ab) {
+                    lv_obj_send_event(app.popup_btns[0],LV_EVENT_CLICKED,NULL);
+                    navigation_ok = navigation_ok && app.seek_editing && app.timeline.cursor_visible;
+                }
+            }
+            app.audio.active=false;
+        } else if (snap_tools) {
             if (!app.library.root)
                 app.library.root = strdup("/sd/music");
             open_play_tools(&app);
@@ -917,6 +1036,16 @@ int snapshot(const char *page_name, const char *path)
             rmdir(tmp);
         }
     }
+    if (!strcmp(page_name, "transient")) {
+        open_settings(&app);
+        move_list_to_index(&app, 11);
+        transient_open(&app);
+        navigation_ok = navigation_ok && transient_visible();
+        transient_key(&app, HAL_KEY_2);
+        transient_key(&app, HAL_KEY_4);
+        navigation_ok = navigation_ok && !transient_visible() && app.list_mode == LIST_SETTINGS;
+        transient_open(&app);
+    }
     bool guide_menu = !strcmp(page_name, "guide-menu");
     bool guide_flow = !strcmp(page_name, "guide-flow");
     if (guide_menu || guide_flow) {
@@ -948,6 +1077,53 @@ int snapshot(const char *page_name, const char *path)
             open_guide_topic(&app, 4);
         }
     }
+    bool cue_details = !strcmp(page_name,"cue-details");
+    bool cue_whole_details = !strcmp(page_name,"cue-whole-details");
+    if (!strcmp(page_name,"cue-library") || cue_details || cue_whole_details) {
+        const char *fixture=getenv("SONIX_CUE_REAL");
+        if (!fixture || !*fixture) return 1;
+        char root[1024];
+        snprintf(root,sizeof root,"%s",fixture);
+        char *slash=strrchr(root,'/');
+        if (!slash) return 1;
+        *slash=0;
+        music_index_list_close(&app.items);
+        music_library_close(&app.library);
+        if (!music_library_open(&app.library,root,NULL) || !open_browser(&app,strdup(fixture)))
+            return 1;
+        navigation_ok = navigation_ok && app.browser.count==7 && app.browser.entries[0].whole_cue;
+        navigation_ok = navigation_ok &&
+                        !strcmp(lv_label_get_text(app.list_names[0]), "全轨播放");
+        if (cue_details || cue_whole_details) {
+            char track_path[1024];
+            size_t i = cue_details ? 1 : 0;
+            if (!music_library_copy_track(&app.library, app.browser.entries[i].track_index,
+                                          track_path, sizeof track_path, NULL))
+                return 1;
+            open_details_for_path(&app, track_path);
+            const char *details = lv_label_get_text(app.details_text);
+            navigation_ok = navigation_ok && app.page == PAGE_DETAILS &&
+                strstr(details, cue_details ? "CUE 逻辑分轨" : "CUE 全轨播放") &&
+                strstr(details, "CUE 文件") &&
+                (!cue_details || (strstr(details, "原文件区间") && strstr(details, "原音频文件")));
+        }
+    }
+    if (!strcmp(page_name, "background-menu")) {
+        show_page(&app, PAGE_HOME);
+        app.session_available = true;
+        atomic_store(&app.audio.running, true);
+        back(&app);
+        navigation_ok = navigation_ok && app.exit_open && app.exit_count == 3;
+        lv_obj_send_event(app.exit_btns[0], LV_EVENT_CLICKED, NULL);
+        navigation_ok = navigation_ok && !app.exit_open && !app.exit_requested;
+        back(&app);
+        lv_obj_send_event(app.exit_btns[2], LV_EVENT_CLICKED, NULL);
+        navigation_ok = navigation_ok && app.background_requested && app.exit_requested;
+        app.background_requested = app.exit_requested = false;
+        app.exit_open = false;
+        back(&app);
+        atomic_store(&app.audio.running, false);
+    }
     lv_refr_now(display);
     FILE *output = fopen(path, "wb");
     int result = !navigation_ok || !output || fwrite(frame, 1, 360u * 640u * 2u, output) !=
@@ -960,6 +1136,32 @@ int snapshot(const char *page_name, const char *path)
         result |= app.key_indicator.visible ||
                   !lv_obj_has_flag(app.key_indicator.root, LV_OBJ_FLAG_HIDDEN);
     }
+    if (!strcmp(page_name, "background-menu")) {
+        unsigned volume = atomic_load(&app.audio.volume);
+        atomic_store(&app.audio.track_seq, 42);
+        sonix_foreground_ui_release(&app, false);
+        memset(&app.platform, 0, sizeof(app) - offsetof(sonix_app_t, platform));
+        lv_init();
+        app.platform.width = 360;
+        app.platform.height = 640;
+        display = lv_display_create(360, 640);
+        if (!display) return 1;
+        app.platform.display = display;
+        lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
+        lv_display_set_flush_cb(display, snapshot_flush);
+        lv_display_set_buffers(display, frame, NULL, 360u * 640u * 2u,
+                               LV_DISPLAY_RENDER_MODE_DIRECT);
+        if (!sonix_foreground_ui_build(&app)) return 1;
+        show_page(&app, PAGE_PLAYER);
+        lv_refr_now(display);
+        result |= atomic_load(&app.audio.volume) != volume ||
+                  atomic_load(&app.audio.track_seq) != 42;
+        sonix_foreground_ui_release(&app, false);
+        music_audio_destroy(&app.audio);
+        sonix_state_free(&app.state_cfg);
+        free(frame);
+        return result;
+    }
     music_index_list_close(&app.items);
     music_groups_close(&app.groups);
     sonix_state_free(&app.state_cfg);
@@ -967,6 +1169,7 @@ int snapshot(const char *page_name, const char *path)
     sonix_cover_free(&app.cover);
     sonix_cover_free(&app.ctx_cover);
     music_audio_destroy(&app.audio);
+    free(app.cue);
     epass_volume_overlay_deinit(&app.volume);
     epass_key_indicator_deinit(&app.key_indicator);
     epass_nav_deinit(&app.nav);

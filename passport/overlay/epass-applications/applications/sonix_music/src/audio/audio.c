@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include "audio.h"
+#include "epass_audio_focus.h"
+#include "epass_cue.h"
 #include "aac_m4a.h"
 #include "gain.h"
 #include "duration.h"
@@ -94,7 +96,9 @@ typedef struct {
     unsigned seek_ms;
     unsigned rate;
     unsigned period_frames;
-    ma_uint64 start_frame;
+    ma_uint64 start_frame, physical_frames, segment_start, segment_end;
+    epass_cue_ref_t ref;
+    epass_cue_t *cue;
     float rg_gain_db;
     float rg_peak;
     music_audio_t *audio;
@@ -797,6 +801,7 @@ static void ring_destroy(decode_ring_t *ring)
 {
     free(ring->path);
     ring->path = NULL;
+    free(ring->cue); ring->cue=NULL;
     pthread_cond_destroy(&ring->can_read);
     pthread_cond_destroy(&ring->can_write);
     pthread_mutex_destroy(&ring->mu);
@@ -824,13 +829,35 @@ static void *decode_worker(void *data)
     }
 
     unsigned dur = track_duration(ring->path, &ds->decoder, rate);
-    atomic_store(&ring->audio->duration, dur);
+    ma_uint64 physical = (ma_uint64)dur*rate;
+    const char *ext=strrchr(ring->path,'.');
+    ma_uint64 exact=0;
+    if (ext && (!strcasecmp(ext,".flac") || !strcasecmp(ext,".wav")) &&
+        ma_decoder_get_length_in_pcm_frames(&ds->decoder,&exact)==MA_SUCCESS && exact)
+        physical=exact;
+    ma_uint64 segment_start=(ma_uint64)ring->ref.start_frame*rate/75u;
+    ma_uint64 segment_end=ring->ref.end_frame ? (ma_uint64)ring->ref.end_frame*rate/75u : physical;
+    if (physical && (!segment_end || segment_end>physical)) segment_end=physical;
+    if (ring->ref.number && (segment_end<=segment_start || !rate)) {
+        close_decoder_stream(ds);free(ds);
+        pthread_mutex_lock(&ring->mu);
+        ring->open_failed=ring->done=true;
+        pthread_cond_broadcast(&ring->can_read);
+        pthread_mutex_unlock(&ring->mu);
+        return NULL;
+    }
+    atomic_store(&ring->audio->source_duration_ms,(unsigned)(physical*1000/rate));
+    atomic_store(&ring->audio->segment_start_ms,(unsigned)(segment_start*1000/rate));
+    atomic_store(&ring->audio->segment_end_ms,(unsigned)(segment_end*1000/rate));
+    atomic_store(&ring->audio->duration,segment_end>segment_start ?
+                 (unsigned)((segment_end-segment_start+rate-1)/rate) : dur);
     sonix_tags_t tags = {0};
     sonix_tags_read(ring->path, &tags);
     ma_uint64 start_frame = 0;
-    if (ring->seek_ms > 0) {
-        ma_uint64 target = ((ma_uint64)ring->seek_ms * rate) / 1000ULL;
-        if (!dur || target < (ma_uint64)dur * rate) {
+    ma_uint64 target=segment_start+(ma_uint64)ring->seek_ms*rate/1000u;
+    if (ring->ref.number && target>=segment_end) target=segment_end-1;
+    if (target > 0) {
+        if (!physical || target < physical) {
             uint64_t src_target = (ds->src_rate && ds->out_rate && ds->src_rate != ds->out_rate)
                 ? (target * (uint64_t)ds->src_rate) / (uint64_t)ds->out_rate
                 : target;
@@ -847,12 +874,23 @@ static void *decode_worker(void *data)
                                 : (ma_decoder_seek_to_pcm_frame(&ds->decoder, target) == MA_SUCCESS)))));
             if (seek_ok)
                 start_frame = target;
+            else if (ring->ref.number) {
+                close_decoder_stream(ds);free(ds);
+                pthread_mutex_lock(&ring->mu);
+                ring->open_failed=ring->done=true;
+                pthread_cond_broadcast(&ring->can_read);
+                pthread_mutex_unlock(&ring->mu);
+                return NULL;
+            }
         }
     }
     pthread_mutex_lock(&ring->mu);
     ring->rate = rate;
     ring->period_frames = period_frames;
     ring->start_frame = start_frame;
+    ring->physical_frames=physical;
+    ring->segment_start=segment_start;
+    ring->segment_end=segment_end;
     ring->rg_gain_db = tags.has_rg ? tags.rg_gain_db : 0.0f;
     ring->rg_peak = tags.has_rg ? tags.rg_peak : 0.0f;
     pthread_mutex_unlock(&ring->mu);
@@ -899,8 +937,20 @@ static void *decode_worker(void *data)
 static bool ring_start_track(decode_ring_t *ring, music_audio_t *audio,
                              const char *path, unsigned seek_ms)
 {
-    free(ring->path);
-    ring->path = strdup(path);
+    free(ring->path);ring->path=NULL;
+    free(ring->cue);ring->cue=NULL;
+    memset(&ring->ref,0,sizeof ring->ref);
+    char cue_path[1024];unsigned number;
+    const char *media=path;
+    if (epass_cue_ref_id(path,cue_path,sizeof cue_path,&number)) {
+        if (!epass_cue_ref_resolve(path,&ring->ref)) return false;
+        ring->cue=malloc(sizeof *ring->cue);
+        if (!ring->cue || !epass_cue_read(cue_path,ring->cue)) {
+            free(ring->cue);ring->cue=NULL;return false;
+        }
+        media=ring->ref.audio;
+    }
+    ring->path = strdup(media);
     if (!ring->path)
         return false;
     ring->head = 0;
@@ -975,6 +1025,26 @@ void music_audio_clear_ab(music_audio_t *audio)
     pthread_mutex_lock(&audio->queue_mu);
     ab_clear(audio);
     pthread_mutex_unlock(&audio->queue_mu);
+}
+
+bool music_audio_set_ab(music_audio_t *audio, unsigned start, unsigned end, unsigned position, bool seek)
+{
+    if (!audio->queue_mu_ready || !audio->active || end <= start || end-start < 1000)
+        return false;
+    pthread_mutex_lock(&audio->queue_mu);
+    unsigned cur = atomic_load(&audio->current_track);
+    bool ok = cur < audio->queue_count && atomic_load(&audio->running);
+    if (ok) {
+        atomic_store(&audio->ab_end_ms,0);
+        atomic_store(&audio->ab_start_plus_one,start+1);
+        atomic_store(&audio->ab_end_ms,end);
+        if (seek) {
+            audio->pending_seek_ms = position >= start && position < end ? position : start;
+            atomic_store(&audio->requested_track,cur);
+        }
+    }
+    pthread_mutex_unlock(&audio->queue_mu);
+    return ok;
 }
 
 ab_result_t music_audio_mark_ab(music_audio_t *audio)
@@ -1109,7 +1179,7 @@ static void update_sample_peak(music_audio_t *audio, const int32_t *src, unsigne
 static void publish_vis_snapshot(music_audio_t *audio, const int32_t *src,
                                  unsigned frames, unsigned rate)
 {
-    if (!audio || !audio->vis_ring || !src || frames == 0)
+    if (!audio || !atomic_load(&audio->vis_enabled) || !audio->vis_ring || !src || frames == 0)
         return;
     uint32_t w = atomic_load_explicit(&audio->vis_write_pos, memory_order_relaxed);
     const unsigned mask = MUSIC_VIS_RING_FRAMES - 1u;
@@ -1120,6 +1190,54 @@ static void publish_vis_snapshot(music_audio_t *audio, const int32_t *src,
     }
     atomic_store_explicit(&audio->vis_cur_rate, rate, memory_order_relaxed);
     atomic_store_explicit(&audio->vis_write_pos, w + frames, memory_order_release);
+}
+
+/* Called only on the boundary block. The CUE was parsed before decoding,
+ * so the RT playback thread does no filesystem I/O here. */
+static bool cue_contiguous(music_audio_t *audio,decode_ring_t *ring,
+                           unsigned rate,bool commit,ma_uint64 *start,ma_uint64 *end)
+{
+    if (!ring->cue || !ring->ref.number || atomic_load(&audio->ab_end_ms) ||
+        atomic_load(&audio->stop_after_current) || atomic_load(&audio->requested_track)!=MUSIC_NO_TRACK)
+        return false;
+    bool ok=false;
+    pthread_mutex_lock(&audio->queue_mu);
+    if (audio->mode==PLAY_MODE_REPEAT_ONE || audio->priority_next<audio->queue_count ||
+        !audio->play_order || audio->order_pos+1>=audio->queue_count) goto done;
+    unsigned idx=audio->play_order[audio->order_pos+1];
+    if (idx>=audio->queue_count) goto done;
+    const char *id=audio->queue_paths[idx];
+    char cue[1024];unsigned number;
+    if (!epass_cue_ref_id(id,cue,sizeof cue,&number) || strcmp(cue,ring->ref.cue)) goto done;
+    for (size_t i=1;i<ring->cue->count;i++) {
+        epass_cue_track_t *previous=&ring->cue->tracks[i-1], *next=&ring->cue->tracks[i];
+        if (previous->number!=ring->ref.number || next->number!=number ||
+            strcmp(previous->file,next->file)) continue;
+        ma_uint64 boundary=(ma_uint64)next->frame*rate/75u;
+        if (boundary!=*end) break;
+        ma_uint64 limit=ring->physical_frames;
+        if (i+1<ring->cue->count && !strcmp(next->file,ring->cue->tracks[i+1].file))
+            limit=(ma_uint64)ring->cue->tracks[i+1].frame*rate/75u;
+        if (ring->physical_frames && limit>ring->physical_frames) limit=ring->physical_frames;
+        if (limit<=boundary) break;
+        if (commit) {
+            ring->ref.number=number;
+            *start=boundary;*end=limit;
+            ++audio->order_pos;
+            snprintf(audio->active_path,sizeof audio->active_path,"%s",id);
+            atomic_store(&audio->segment_start_ms,(unsigned)(boundary*1000/rate));
+            atomic_store(&audio->segment_end_ms,(unsigned)(limit*1000/rate));
+            atomic_store(&audio->duration,(unsigned)((limit-boundary+rate-1)/rate));
+            atomic_store(&audio->elapsed,0);atomic_store(&audio->elapsed_ms,0);
+            ab_clear(audio);
+            atomic_store(&audio->current_track,idx);
+            atomic_fetch_add(&audio->track_seq,1);
+        }
+        ok=true;break;
+    }
+done:
+    pthread_mutex_unlock(&audio->queue_mu);
+    return ok;
 }
 
 static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
@@ -1138,6 +1256,7 @@ static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
     unsigned rate = ring->rate ? ring->rate : MUSIC_RATE;
     unsigned period_frames = ring->period_frames ? ring->period_frames : MUSIC_PERIOD;
     ma_uint64 total = ring->start_frame;
+    ma_uint64 segment_start=ring->segment_start,segment_end=ring->segment_end;
     float rg_gain_db = ring->rg_gain_db;
     float rg_peak = ring->rg_peak;
     pthread_mutex_unlock(&ring->mu);
@@ -1189,8 +1308,8 @@ static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
         atomic_store(&audio->prestart_ok, 1);
     }
 
-    atomic_store(&audio->elapsed_ms, (unsigned)((total * 1000ULL) / rate));
-    atomic_store(&audio->elapsed, (unsigned)(total / rate));
+    atomic_store(&audio->elapsed_ms, (unsigned)(((total-segment_start) * 1000ULL) / rate));
+    atomic_store(&audio->elapsed, (unsigned)((total-segment_start) / rate));
 
     music_gain_t gain = {0};
     unsigned volume = UINT_MAX;
@@ -1230,6 +1349,12 @@ static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
         }
         bool tone_active = atomic_load(&audio->test_tone);
         unsigned frames = tone_active ? period_frames : current.frames;
+        bool boundary_block=ring->ref.number && segment_end &&
+                            total+frames>=segment_end && !tone_active;
+        if (boundary_block) frames=(unsigned)(segment_end-total);
+        if (!frames) break;
+        bool continuous=boundary_block && !stop && !pause && !switching &&
+                        cue_contiguous(audio,ring,rate,false,&segment_start,&segment_end);
         const int32_t *src = current.samples;
         if (tone_active) {
             fill_test_tone(tone_buf, frames, &tone_phase);
@@ -1237,7 +1362,8 @@ static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
         }
         update_sample_peak(audio, src, frames);
         publish_vis_snapshot(audio, src, frames, rate);
-        bool last = !tone_active && next.frames == 0;
+        bool last = (!tone_active && next.frames == 0 && frames==current.frames) ||
+                    (boundary_block && !continuous);
         unsigned lead = 0;
         unsigned bits = ctx->bits;
         void *samples = bits == 24 ? (void *)output.words : (void *)output.halfwords;
@@ -1246,8 +1372,9 @@ static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
             music_gain_target(&gain, volume_gain, lead);
             music_gain_apply(&gain, src, samples, lead, bits);
         }
-        bool tail = last || (!tone_active && next.frames < period_frames && gain.current != 0);
-        unsigned ramp_frames = tail ? frames - lead + next.frames : FADE_FRAMES;
+        bool tail = last || (!tone_active && !continuous && next.frames < period_frames && gain.current != 0);
+        unsigned ramp_frames = boundary_block && !continuous ? frames-lead :
+                               tail ? frames-lead+next.frames : FADE_FRAMES;
         music_gain_target(&gain, stop || pause || tail || switching ? 0 : volume_gain, ramp_frames);
         music_gain_apply(&gain, src + lead * MUSIC_CHANNELS,
                          (uint8_t *)samples + lead * frame_bytes(bits), frames - lead, bits);
@@ -1279,19 +1406,28 @@ static playback_state_t stream_track(music_audio_t *audio, decode_ring_t *ring,
         }
 
         total += frames;
-        atomic_store(&audio->elapsed_ms, (unsigned)((total * 1000ULL) / rate));
-        atomic_store(&audio->elapsed, (unsigned)(total / rate));
+        atomic_store(&audio->elapsed_ms, (unsigned)(((total-segment_start) * 1000ULL) / rate));
+        atomic_store(&audio->elapsed, (unsigned)((total-segment_start) / rate));
         atomic_store(&audio->state, switching ? MUSIC_SWITCHING : MUSIC_PLAYING);
         unsigned boundary=atomic_load_explicit(&audio->ab_end_ms,memory_order_relaxed);
         if (boundary && !switching && !stop && !pause &&
             atomic_load_explicit(&audio->elapsed_ms,memory_order_relaxed)>=boundary)
             ab_repeat(audio,pending);
-        if (last)
-            break;
+        if (boundary_block) {
+            if (!continuous || *pending!=MUSIC_NO_TRACK ||
+                !cue_contiguous(audio,ring,rate,true,&segment_start,&segment_end)) break;
+        } else if (last) break;
 
         if (!tone_active) {
-            current = next;
-            ring_pop_block(ring, &next, &decoded_ok);
+            if (frames<current.frames) {
+                current.frames-=frames;
+                memmove(current.samples,current.samples+(size_t)frames*MUSIC_CHANNELS,
+                        (size_t)current.frames*MUSIC_CHANNELS*sizeof current.samples[0]);
+            } else {
+                current = next;
+                ring_pop_block(ring, &next, &decoded_ok);
+                if (!current.frames) break;
+            }
         }
     }
     return decoded_ok || *pending != MUSIC_NO_TRACK || atomic_load(&audio->stop)
@@ -1379,6 +1515,9 @@ static playback_state_t run_playlist(music_audio_t *audio, playback_ctx_t *ctx)
         atomic_store(&audio->elapsed, seek_ms / 1000u);
         atomic_store(&audio->elapsed_ms, seek_ms);
         atomic_store(&audio->duration, 0);
+        atomic_store(&audio->segment_start_ms,0);
+        atomic_store(&audio->segment_end_ms,0);
+        atomic_store(&audio->source_duration_ms,0);
         atomic_store(&audio->sample_peak, 0);
         atomic_store(&audio->state, MUSIC_LOADING);
         atomic_fetch_add(&audio->track_seq, 1);
@@ -1405,7 +1544,7 @@ static playback_state_t run_playlist(music_audio_t *audio, playback_ctx_t *ctx)
                 pending = MUSIC_NO_TRACK;
             } else {
                 pthread_mutex_lock(&audio->queue_mu);
-                pending = next_auto_track_locked(audio, index);
+                pending = next_auto_track_locked(audio, atomic_load(&audio->current_track));
                 pthread_mutex_unlock(&audio->queue_mu);
             }
         }
@@ -1444,7 +1583,11 @@ static void *playback_worker(void *data)
         setpriority(PRIO_PROCESS, 0, -15);
 
     playback_state_t state = MUSIC_NO_CARD;
-    int card = music_codec_card();
+    if (audio->focus_fd < 0)
+        audio->focus_fd = epass_audio_acquire();
+    int card = audio->focus_fd < 0 ? -1 : music_codec_card();
+    if (audio->focus_fd < 0)
+        state = MUSIC_AUDIO_BUSY;
     if (card >= 0 && !atomic_load(&audio->stop)) {
         playback_ctx_t ctx = {.card = (unsigned)card};
         /* Wait for the decoder's actual format, never speculatively open 48 kHz. */
@@ -1471,6 +1614,8 @@ static void *playback_worker(void *data)
         } else if (ctx.pcm)
             pcm_close(ctx.pcm);
     }
+    if (!audio->idle_pcm)
+        epass_audio_release(&audio->focus_fd);
     atomic_store(&audio->pcm_bits, 0);
     atomic_store(&audio->pcm_rate, 0);
     atomic_store(&audio->ring_fill_pct, 0);
@@ -1482,6 +1627,8 @@ static void *playback_worker(void *data)
 void music_audio_init(music_audio_t *audio, play_mode_t initial_mode)
 {
     memset(audio, 0, sizeof(*audio));
+    audio->focus_fd = -1;
+    atomic_init(&audio->vis_enabled, true);
     pthread_mutex_init(&audio->queue_mu, NULL);
     audio->queue_mu_ready = true;
     audio->rng_state = (unsigned)time(NULL) ^ 0xa5a55a5au;
@@ -1501,13 +1648,20 @@ void music_audio_init(music_audio_t *audio, play_mode_t initial_mode)
     atomic_store(&audio->vis_calib_delta_ms, -16);
 }
 
-void music_audio_destroy(music_audio_t *audio)
+void music_audio_release_device(music_audio_t *audio)
 {
     music_audio_stop(audio);
     if (audio->idle_pcm) {
         pcm_close(audio->idle_pcm);
         audio->idle_pcm = NULL;
     }
+    if (audio->queue_mu_ready)
+        epass_audio_release(&audio->focus_fd);
+}
+
+void music_audio_destroy(music_audio_t *audio)
+{
+    music_audio_release_device(audio);
     free(audio->vis_ring);
     audio->vis_ring = NULL;
     if (audio->queue_mu_ready) {
@@ -1547,6 +1701,19 @@ bool music_audio_play_queue_ex(music_audio_t *audio, char *const *tracks, unsign
             return false;
         }
         queue_order[i] = i;
+    }
+
+    if (!atomic_load(&audio->running) && audio->focus_fd < 0) {
+        audio->focus_fd = epass_audio_acquire();
+        if (audio->focus_fd < 0) {
+            for (unsigned i = 0; i < count; ++i)
+                free(copy[i]);
+            free(copy);
+            free(order);
+            free(queue_order);
+            atomic_store(&audio->state, MUSIC_AUDIO_BUSY);
+            return false;
+        }
     }
 
     pthread_mutex_lock(&audio->queue_mu);
@@ -1600,6 +1767,8 @@ bool music_audio_play_queue_ex(music_audio_t *audio, char *const *tracks, unsign
     audio->active = pthread_create(&audio->worker, NULL, playback_worker, audio) == 0;
     if (!audio->active) {
         atomic_store(&audio->running, false);
+        if (!audio->idle_pcm)
+            epass_audio_release(&audio->focus_fd);
         atomic_store(&audio->state, MUSIC_PCM_ERROR);
     }
     return audio->active;
@@ -1684,6 +1853,23 @@ static bool trigger_index_locked(music_audio_t *audio, unsigned target)
         return true;
     }
     return false;
+}
+
+bool music_audio_select_path(music_audio_t *audio,const char *path)
+{
+    if (!audio || !audio->queue_mu_ready || !path) return false;
+    pthread_mutex_lock(&audio->queue_mu);
+    bool ok=false;
+    for (unsigned i=0;audio->play_order && i<audio->queue_count;i++) {
+        unsigned idx=audio->play_order[i];
+        if (idx<audio->queue_count && !strcmp(audio->queue_paths[idx],path)) {
+            audio->order_pos=i;
+            audio->priority_next=MUSIC_NO_TRACK;
+            ok=trigger_index_locked(audio,idx);break;
+        }
+    }
+    pthread_mutex_unlock(&audio->queue_mu);
+    return ok;
 }
 
 bool music_audio_play_order_pos(music_audio_t *audio, unsigned position)

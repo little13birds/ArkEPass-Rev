@@ -86,6 +86,15 @@ static void hold_confirm(vp_ui_t *ui)
     e.pressed = false;
     vp_ui_handle_key_event(ui, &e);
 }
+static void hold_back(vp_ui_t *ui)
+{
+    vp_key_event_t e = {.pressed = true, .key = VP_KEY_BACK};
+    vp_ui_handle_key_event(ui, &e);
+    ui->back_at -= CONFIRM_HOLD_MS;
+    vp_ui_tick(ui);
+    e.pressed = false;
+    vp_ui_handle_key_event(ui, &e);
+}
 static void finish(vp_ui_t *ui)
 {
     position = 0;
@@ -151,9 +160,14 @@ int main(void)
             assert(truncate(file, 52428800) == 0); /* sparse mock movie */
     }
     ui = vp_ui_create(&p, &mp, NULL);
-    assert(ui && ui->at_home && ui->files.count == 15);
+    assert(ui && ui->at_home && ui->browse_model.files.count == 15);
     render(p.display, "video-home.raw");
     choose_tile(ui, HOME_FILES);
+    ui->selected = 3;
+    refresh_list(ui);
+    assert(strstr(lv_label_get_text(ui->picker.text[3]), "        ") != NULL);
+    ui->selected = 0;
+    refresh_list(ui);
     for (int i = 0; i < 14; i++)
         tap(ui, VP_KEY_NEXT);
     assert(ui->selected == 14 && ui->picker.first == 4);
@@ -190,8 +204,18 @@ int main(void)
     assert(recent.count == HISTORY_LIMIT && !strcmp(recent.rec[0].id.name, "12.mp4"));
     choose_tile(ui, HOME_FILES);
     hold_confirm(ui);
-    assert(ui->subpage == SHOW_INFO);
+    assert(ui->popup_ui.visible && ui->popup_ui.tag == 1 && ui->popup_ui.count == 3);
+    render(p.display, "video-menu.raw");
+    tap(ui, VP_KEY_NEXT);
+    tap(ui, VP_KEY_ENTER);
+    assert(ui->details_ui.visible);
     render(p.display, "video-details.raw");
+    tap(ui, VP_KEY_ENTER);
+    assert(!ui->details_ui.visible && !ui->playing);
+    hold_confirm(ui);
+    tap(ui, VP_KEY_NEXT);
+    tap(ui, VP_KEY_ENTER);
+    assert(ui->details_ui.visible);
     tap(ui, VP_KEY_BACK);
     choose_tile(ui, HOME_HISTORY);
     assert(ui->subpage == SHOW_HISTORY);
@@ -236,7 +260,7 @@ int main(void)
     assert(epass_replace_file("clips/02  Piano Concert.MP4", "changed", 7));
     tap(ui, VP_KEY_ENTER);
     assert(ui->playing && !ui->asking && position == 0);
-    hold_confirm(ui);
+    hold_back(ui);
     assert(ui->volume_ui.visible && p.ui_height == 84 && !ui->menu);
     tap(ui, VP_KEY_NEXT);
     assert(gain == 21);
@@ -245,8 +269,9 @@ int main(void)
     assert(!ui->volume_ui.visible && ui->playing && !p.ui_height);
     tap(ui, VP_KEY_ENTER);
     hold_confirm(ui);
-    tap(ui, VP_KEY_ENTER);
-    assert(ui->menu && !paused && !ui->volume_ui.visible);
+    assert(ui->popup_ui.visible && ui->popup_ui.tag == 2);
+    tap(ui, VP_KEY_BACK);
+    assert(ui->menu && !paused && !ui->popup_ui.visible);
     tap(ui, VP_KEY_BACK);
     tap(ui, VP_KEY_BACK);
     for (int i = 1; i < 14; i++)
@@ -359,6 +384,53 @@ int main(void)
     assert(ui->playing && paused && ui->menu);
     puts("PASS: volume overlay, settings persistence, cancel, malformed/unwritable config, EOF "
          "modes, missing file, external");
+    vp_ui_destroy(ui);
+    /* Nested directory browsing derived from the catalog index. */
+    assert(mkdir("clips/Sub", 0700) == 0);
+    assert(epass_replace_file("clips/Sub/inner.mp4", "test", 4));
+    ui = vp_ui_create(&p, &mp, NULL);
+    assert(ui);
+    choose_tile(ui, HOME_FILES);
+    assert(!strcmp(lv_label_get_text(ui->picker.status), ""));
+    size_t dir_row = SIZE_MAX;
+    for (size_t i = 0; i < ui->browse_model.files.count; ++i) {
+        if (ui->browse_model.dir_flags && ui->browse_model.dir_flags[i] && !strcmp(ui->browse_model.files.names[i], "Sub/")) {
+            dir_row = i;
+            break;
+        }
+    }
+    assert(dir_row != SIZE_MAX);
+    if (dir_row < EPASS_PICKER_ROWS) {
+        assert(!lv_obj_has_flag(ui->picker.tag[dir_row], LV_OBJ_FLAG_HIDDEN));
+        assert(!strcmp(lv_label_get_text(ui->picker.tag[dir_row]), "[目录]"));
+        assert(!strcmp(lv_label_get_text(ui->picker.text[dir_row]), "Sub"));
+    }
+    open_subpage(ui, SHOW_INFO);
+    assert(ui->details_ui.visible);
+    epass_details_close(&ui->details_ui);
+    assert(!ui->details_ui.visible);
+    size_t before_repeat = ui->selected;
+    vp_key_event_t repeat = {.key = VP_KEY_NEXT, .pressed = true, .repeat = true};
+    vp_ui_handle_key_event(ui, &repeat);
+    assert(ui->selected == (before_repeat + 3 < ui->browse_model.files.count ? before_repeat + 3
+                                                                  : ui->browse_model.files.count - 1));
+    ui->selected = dir_row;
+    refresh_list(ui);
+    tap(ui, VP_KEY_ENTER);
+    assert(!strcmp(ui->browse_model.browse_dir, "Sub") && ui->browse_model.files.count == 1 && ui->browse_model.dir_flags &&
+           !ui->browse_model.dir_flags[0] && !strcmp(ui->browse_model.files.names[0], "Sub/inner.mp4"));
+    assert(!strcmp(lv_label_get_text(ui->picker.text[0]), "inner.mp4"));
+    assert(lv_obj_has_flag(ui->picker.tag[0], LV_OBJ_FLAG_HIDDEN));
+    tap(ui, VP_KEY_ENTER);
+    assert(ui->playing && !strcmp(ui->current.name, "Sub/inner.mp4"));
+    assert(find_seen(&ui->history, "Sub/inner.mp4") >= 0);
+    tap(ui, VP_KEY_BACK);
+    assert(!ui->playing);
+    tap(ui, VP_KEY_BACK);
+    assert(ui->browse_model.browse_dir[0] == 0 && ui->selected == dir_row);
+    vp_ui_destroy(ui);
+    ui = vp_ui_create(&p, &mp, NULL);
+    assert(ui && find_seen(&ui->history, "Sub/inner.mp4") >= 0);
     vp_ui_destroy(ui);
     puts("PASS: video UI, directory scan, volume, pause, resume, restart, EOF, replacement");
 }

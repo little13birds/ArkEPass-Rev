@@ -1,9 +1,17 @@
+#ifndef VIDEO_DIR
+#define VIDEO_DIR "/sd/video"
+#endif
+
 #include "ui.h"
 #include "config.h"
 
+#include "epass_dialogs.h"
 #include "epass_editor.h"
 #include "epass_key_indicator.h"
 #include "epass_picker.h"
+#include "epass_browse_view.h"
+#include "epass_browse_model.h"
+#include "epass_catalog.h"
 #include "resume.h"
 #include "settings.h"
 #include "subtitles.h"
@@ -17,17 +25,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef VIDEO_DIR
-#define VIDEO_DIR "/sd/video"
-#endif
 #include "history.h"
 #define LAST_VIDEO VIDEO_DIR "/.last-video"
 #define SETTINGS_FILE VIDEO_DIR "/.video-settings"
-#define CONFIRM_HOLD_MS 550u
-#define HOLD_MS 400u
-#define REPEAT_MS 150u
+#define VIDEO_INDEX VIDEO_DIR "/.video-index"
+#define CONFIRM_HOLD_MS EPASS_KEY_HOLD_MS
+#define HOLD_MS EPASS_KEY_HOLD_MS
+#define REPEAT_MS EPASS_KEY_REPEAT_MS
 #define SEEK_IDLE_MS 300u
-#define COLOR_BG 0x181818
+#define COLOR_BG EPASS_COL_BG_LIST
 #define COLOR_ACCENT 0x5aa0ff
 
 enum { HOME_FILES, HOME_HISTORY, HOME_LAST, HOME_SETTINGS, HOME_COUNT };
@@ -44,13 +50,14 @@ struct vp_ui {
     lv_obj_t *status, *time, *action, *progress, *strip;
     lv_font_t *font, *mini;
     epass_picker_t picker;
+    epass_browse_view_t browse;
+    epass_browse_model_t browse_model;
     epass_key_indicator_t indicator;
-    epass_files_t files;
     epass_editor_t choice;
     vp_bookmark_t saved, current;
     lv_obj_t *prompt, *title, *value, *desc;
-    bool asking, settings, editing, confirm_down, scan_failed;
-    uint32_t confirm_at;
+    bool asking, settings, editing, confirm_down, back_down, scan_failed;
+    uint32_t confirm_at, back_at;
     size_t saved_first;
     int option;
     vp_history_t history;
@@ -59,6 +66,8 @@ struct vp_ui {
     vp_options_t opts;
     lv_obj_t *option_values[OPT_COUNT];
     epass_volume_overlay_t volume_ui;
+    epass_popup_menu_t popup_ui;
+    epass_details_t details_ui;
     size_t selected;
     bool playing, external, should_exit, menu, seeking, held_long;
     vp_key_t held;
@@ -83,7 +92,16 @@ static void show_scene(vp_ui_t *ui)
         hide(ui->controls, true);
         hide(ui->quick, true);
         hide(ui->volume_hint, true);
-        vp_platform_show_ui(ui->platform, 84);
+        epass_volume_overlay_place(&ui->volume_ui,
+                                   ui->playing ? 6 : ui->platform->height * 178 / 640);
+        vp_platform_show_ui(ui->platform, ui->playing ? 84 : ui->platform->height);
+        return;
+    }
+    if (ui->popup_ui.visible || ui->details_ui.visible) {
+        hide(ui->controls, true);
+        hide(ui->quick, true);
+        hide(ui->volume_hint, true);
+        vp_platform_show_ui(ui->platform, ui->platform->height);
         return;
     }
     bool strip = ui->playing && !ui->menu && ui->seeking;
@@ -101,8 +119,9 @@ static void show_scene(vp_ui_t *ui)
                                                    : 0);
 }
 
-static bool accept_video(const char *name)
+static bool accept_video(const char *name, void *user)
 {
+    (void)user;
     const char *dot = strrchr(name, '.');
     return dot && !strcasecmp(dot, ".mp4");
 }
@@ -110,7 +129,61 @@ static bool accept_video(const char *name)
 static const char *file_name(void *context, size_t i)
 {
     vp_ui_t *ui = context;
-    return ui->files.names[i];
+    return ui->browse_model.files.names[i];
+}
+
+static const char *file_display_name(void *context, size_t i)
+{
+    vp_ui_t *ui = context;
+    static char text[PATH_MAX];
+    epass_browse_display_name(i < ui->browse_model.files.count ? ui->browse_model.files.names[i] : "", text, sizeof text);
+    return text;
+}
+
+static bool row_is_dir(const vp_ui_t *ui, size_t row)
+{
+    return ui->browse_model.dir_flags && row < ui->browse_model.files.count && ui->browse_model.dir_flags[row];
+}
+
+static epass_browse_tag_t file_row_tag(void *context, size_t i)
+{
+    vp_ui_t *ui = context;
+    return row_is_dir(ui, i) ? EPASS_BROWSE_TAG_DIRECTORY : EPASS_BROWSE_TAG_NONE;
+}
+
+static size_t playable_count(const vp_ui_t *ui)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < ui->browse_model.files.count; ++i)
+        if (!row_is_dir(ui, i))
+            count++;
+    return count;
+}
+
+static size_t next_playable(const vp_ui_t *ui, size_t row, bool wrap)
+{
+    for (size_t i = row + 1; i < ui->browse_model.files.count; ++i)
+        if (!row_is_dir(ui, i))
+            return i;
+    if (wrap) {
+        for (size_t i = 0; i < row && i < ui->browse_model.files.count; ++i)
+            if (!row_is_dir(ui, i))
+                return i;
+    }
+    return SIZE_MAX;
+}
+
+/* Rebuild the visible rows for one directory from the in-memory catalog.
+ * Row names are root-relative paths; directory rows end in '/' and are only
+ * navigation targets. */
+static bool view_enter(vp_ui_t *ui, const char *dir_rel)
+{
+    return epass_browse_model_enter(&ui->browse_model, dir_rel, &ui->selected);
+}
+
+static bool view_up(vp_ui_t *ui)
+{
+    return epass_browse_model_up(&ui->browse_model, &ui->selected);
 }
 
 static unsigned get_volume(void *context) { return ((vp_ui_t *)context)->volume; }
@@ -124,12 +197,18 @@ static void set_volume(void *context, unsigned percent)
 
 static void refresh_list(vp_ui_t *ui)
 {
-    epass_picker_refresh(&ui->picker, ui->files.count, ui->selected, file_name, ui);
-    char detail[100] = VIDEO_DIR;
-    if (ui->files.count)
-        snprintf(detail, sizeof detail, "%s  ·  %s", VIDEO_DIR,
-                 option_value(OPT_END, ui->opts.value[OPT_END], ui->font != NULL));
-    if (ui->files.count && ui->saved.ms && !strcmp(ui->saved.name, file_name(ui, ui->selected))) {
+    epass_browse_view_refresh(&ui->browse, ui->browse_model.files.count, ui->selected,
+                              file_display_name, file_row_tag, ui);
+    char detail[PATH_MAX + sizeof(VIDEO_DIR) + 128] = VIDEO_DIR;
+    char here[PATH_MAX + sizeof(VIDEO_DIR)];
+    if (ui->browse_model.browse_dir[0])
+        snprintf(here, sizeof here, "%s/%s", VIDEO_DIR, ui->browse_model.browse_dir);
+    else
+        snprintf(here, sizeof here, "%s", VIDEO_DIR);
+    if (ui->browse_model.files.count)
+        snprintf(detail, sizeof detail, "%s", here);
+    if (ui->browse_model.files.count && !row_is_dir(ui, ui->selected) && ui->saved.ms &&
+        !strcmp(ui->saved.name, file_name(ui, ui->selected))) {
         snprintf(detail, sizeof detail,
                  ui->font ? "上次播放至 %02u:%02u" : "Last position %02u:%02u",
                  ui->saved.ms / 60000, ui->saved.ms / 1000 % 60);
@@ -168,11 +247,11 @@ static void settings_page(vp_ui_t *ui, bool on)
     } else {
         ui->picker.first = ui->saved_first;
         lv_label_set_text(ui->picker.heading, ui->font ? "视频播放器" : "Videos");
-        lv_label_set_text(ui->status,
-                          ui->scan_failed
-                              ? (ui->font ? "无法读取 /sd/video" : "Cannot read /sd/video")
-                          : ui->files.count ? (ui->font ? "长按 3  查看详情" : "Hold 3 for details")
-                                            : (ui->font ? "暂无视频" : "No videos"));
+        lv_label_set_text_static(ui->status, "");
+        if (ui->scan_failed)
+            lv_label_set_text(ui->status, ui->font ? "无法读取 /sd/video" : "Cannot read /sd/video");
+        else if (!ui->browse_model.files.count)
+            lv_label_set_text(ui->status, ui->font ? "暂无视频" : "No videos");
         refresh_list(ui);
     }
 }
@@ -248,9 +327,11 @@ static void remember(vp_ui_t *ui)
 static void stop_playback(vp_ui_t *ui, bool failed)
 {
     ui->held = VP_KEY_NONE;
-    ui->confirm_down = false;
+    ui->confirm_down = ui->back_down = false;
     epass_volume_overlay_hide(&ui->volume_ui);
-    lv_label_set_text(ui->status, ui->font ? "长按 3  查看详情" : "Hold 3 for details");
+    epass_popup_menu_close(&ui->popup_ui);
+    epass_details_close(&ui->details_ui);
+    lv_label_set_text_static(ui->status, "");
     if (!failed)
         remember(ui);
     mediaplayer_stop(ui->mp);
@@ -298,8 +379,23 @@ static bool start_playback(vp_ui_t *ui, const char *path)
 
 static void open_selected(vp_ui_t *ui, bool confirmed)
 {
-    if (!ui->files.count)
+    if (!ui->browse_model.files.count || ui->selected >= ui->browse_model.files.count)
         return;
+    if (row_is_dir(ui, ui->selected)) {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof dir, "%s", file_name(ui, ui->selected));
+        size_t len = strlen(dir);
+        if (len && dir[len - 1] == '/')
+            dir[len - 1] = 0;
+        if (!view_enter(ui, dir)) {
+            lv_label_set_text(ui->status, ui->font ? "无法打开目录" : "Cannot open folder");
+            return;
+        }
+        epass_key_indicator_clear(&ui->indicator);
+        lv_label_set_text_static(ui->status, "");
+        refresh_list(ui);
+        return;
+    }
     char path[PATH_MAX];
     int n = snprintf(path, sizeof path, VIDEO_DIR "/%s", file_name(ui, ui->selected));
     if (n < 0 || n >= (int)sizeof path || !vp_identify(&ui->current, path)) {
@@ -350,7 +446,9 @@ static void refresh_subpage(vp_ui_t *ui)
         lv_label_set_text_fmt(ui->picker.subtitle, "%02u:%02u   %u x %u   %u MB",
                               r->duration / 60000, r->duration / 1000 % 60, r->width, r->height,
                               (unsigned)(r->id.bytes / 1048576));
-    } else
+    } else if (ui->subpage == SHOW_INFO)
+        lv_label_set_text(ui->picker.subtitle, zh ? "按 3 / 4 返回" : "3 / 4 Back");
+    else
         lv_label_set_text(ui->picker.subtitle, count ? (zh ? "确认播放" : "Play")
                                                      : (zh ? "暂无播放记录" : "No history"));
 }
@@ -361,8 +459,28 @@ static void open_subpage(vp_ui_t *ui, unsigned page)
     if (page == SHOW_INFO) {
         vp_bookmark_t b;
         char path[PATH_MAX];
-        if (!ui->files.count)
+        if (!ui->browse_model.files.count)
             return;
+        if (row_is_dir(ui, ui->selected)) {
+            char rel[PATH_MAX], shown[PATH_MAX];
+            snprintf(rel, sizeof rel, "%s", file_name(ui, ui->selected));
+            size_t rl = strlen(rel);
+            if (rl && rel[rl - 1] == '/')
+                rel[rl - 1] = 0;
+            epass_browse_display_name(rel, shown, sizeof shown);
+            size_t children =
+                epass_browse_model_child_count(&ui->browse_model, ui->selected);
+            char text[1024];
+            snprintf(text, sizeof text,
+                     zh ? "文件夹:  %.64s\n项目:  %zu 项\n路径:  %s/%.240s"
+                        : "Folder:  %.64s\nItems:  %zu\nPath:  %s/%.240s",
+                     shown, children, VIDEO_DIR, rel);
+            ui->saved_first = ui->picker.first;
+            epass_key_indicator_clear(&ui->indicator);
+            epass_details_open(&ui->details_ui, zh ? "文件夹详情" : "Folder details", text);
+            show_scene(ui);
+            return;
+        }
         snprintf(path, sizeof path, VIDEO_DIR "/%s", file_name(ui, ui->selected));
         if (!vp_identify(&b, path)) {
             lv_label_set_text(ui->status, zh ? "文件已失效" : "Unavailable");
@@ -371,25 +489,31 @@ static void open_subpage(vp_ui_t *ui, unsigned page)
         int i = find_seen(&ui->history, b.name);
         vp_seen_t *r =
             i >= 0 && vp_same_file(&b, &ui->history.rec[i].id) ? &ui->history.rec[i] : NULL;
-        snprintf(ui->info[0], 300, "%s", b.name);
-        snprintf(ui->info[1], 300, zh ? "大小    %lld KB" : "Size    %lld KB", b.bytes / 1024);
+        char text[1024];
         if (r) {
-            snprintf(ui->info[2], 300, zh ? "时长    %02u:%02u" : "Duration    %02u:%02u",
-                     r->duration / 60000, r->duration / 1000 % 60);
-            snprintf(ui->info[3], 300, zh ? "分辨率    %u x %u" : "Resolution    %u x %u", r->width,
-                     r->height);
             unsigned fps = r->frame_us ? 10000000u / r->frame_us : 0;
-            snprintf(ui->info[4], 300, zh ? "帧率    %u.%u FPS" : "Rate    %u.%u FPS", fps / 10,
-                     fps % 10);
+            snprintf(text, sizeof text,
+                     zh ? "文件名:  %s\n大小:  %lld KB (%.1f MB)\n时长:  %02u:%02u\n"
+                          "分辨率:  %u x %u\n帧率:  %u.%u FPS\n路径:  %s"
+                        : "File:  %s\nSize:  %lld KB (%.1f MB)\nDuration:  %02u:%02u\n"
+                          "Resolution:  %u x %u\nRate:  %u.%u FPS\nPath:  %s",
+                     b.name, b.bytes / 1024, (double)b.bytes / 1048576.0,
+                     r->duration / 60000, r->duration / 1000 % 60,
+                     r->width, r->height, fps / 10, fps % 10, path);
         } else {
-            strcpy(ui->info[2], zh ? "时长    播放后可见" : "Duration    --");
-            strcpy(ui->info[3], zh ? "分辨率    --" : "Resolution    --");
-            strcpy(ui->info[4], zh ? "帧率    --" : "Rate    --");
+            snprintf(text, sizeof text,
+                     zh ? "文件名:  %s\n大小:  %lld KB (%.1f MB)\n时长:  播放后可见\n"
+                          "分辨率:  --\n帧率:  --\n路径:  %s"
+                        : "File:  %s\nSize:  %lld KB (%.1f MB)\nDuration:  --\n"
+                          "Resolution:  --\nRate:  --\nPath:  %s",
+                     b.name, b.bytes / 1024, (double)b.bytes / 1048576.0, path);
         }
-        strcpy(ui->info[5], VIDEO_DIR);
-    }
-    if (page == SHOW_INFO)
         ui->saved_first = ui->picker.first;
+        epass_key_indicator_clear(&ui->indicator);
+        epass_details_open(&ui->details_ui, zh ? "视频详情" : "Details", text);
+        show_scene(ui);
+        return;
+    }
     epass_key_indicator_clear(&ui->indicator);
     ui->subpage = page;
     ui->row = 0;
@@ -403,7 +527,9 @@ static void focus_tile(vp_ui_t *ui)
 {
     for (unsigned i = 0; i < HOME_COUNT; ++i) {
         bool selected = ui->tile == i;
-        lv_obj_set_style_bg_color(ui->tiles[i], lv_color_hex(selected ? 0x24354a : 0x303030), 0);
+        lv_obj_set_style_bg_color(ui->tiles[i],
+                                  lv_color_hex(selected ? EPASS_COL_TILE_FOCUS : EPASS_COL_TILE),
+                                  0);
         lv_obj_set_style_border_width(ui->tiles[i], selected ? 2 : 0, 0);
     }
 }
@@ -413,9 +539,11 @@ static void show_home(vp_ui_t *ui)
     if (!ui->settings && !ui->subpage)
         ui->saved_first = ui->picker.first;
     ui->at_home = true;
-    ui->settings = ui->confirm_down = false;
+    ui->settings = ui->confirm_down = ui->back_down = false;
     ui->held = VP_KEY_NONE;
     ui->subpage = 0;
+    epass_popup_menu_close(&ui->popup_ui);
+    epass_details_close(&ui->details_ui);
     epass_key_indicator_clear(&ui->indicator);
     lv_label_set_text_static(ui->home_status, "");
     focus_tile(ui);
@@ -426,9 +554,11 @@ static void sub_key(vp_ui_t *ui, vp_key_t key, int dir)
 {
     unsigned n = sub_count(ui);
     if (dir && n) {
-        ui->row = (ui->row + n + dir) % n;
-        refresh_subpage(ui);
-    } else if (key == VP_KEY_BACK) {
+        if (ui->subpage != SHOW_INFO) {
+            ui->row = (ui->row + n + dir) % n;
+            refresh_subpage(ui);
+        }
+    } else if (key == VP_KEY_BACK || (ui->subpage == SHOW_INFO && key == VP_KEY_ENTER)) {
         if (ui->subpage == SHOW_HISTORY)
             show_home(ui);
         else {
@@ -446,9 +576,27 @@ static void sub_key(vp_ui_t *ui, vp_key_t key, int dir)
                 return;
             }
             size_t i = 0;
-            while (i < ui->files.count && strcmp(b->name, file_name(ui, i)))
+            while (i < ui->browse_model.files.count && strcmp(b->name, file_name(ui, i)))
                 ++i;
-            if (i == ui->files.count) {
+            if (i == ui->browse_model.files.count) {
+                /* History is global to /sd/video; jump to the folder holding
+                 * this entry before selecting its row. */
+                char dir[PATH_MAX];
+                snprintf(dir, sizeof dir, "%s", b->name);
+                char *slash = strrchr(dir, '/');
+                if (slash)
+                    *slash = 0;
+                else
+                    dir[0] = 0;
+                if (!view_enter(ui, dir)) {
+                    lv_label_set_text(ui->status, ui->font ? "文件已失效" : "Unavailable");
+                    return;
+                }
+                i = 0;
+                while (i < ui->browse_model.files.count && strcmp(b->name, file_name(ui, i)))
+                    ++i;
+            }
+            if (i == ui->browse_model.files.count) {
                 lv_label_set_text(ui->status, ui->font ? "文件已失效" : "Unavailable");
                 return;
             }
@@ -537,12 +685,87 @@ static void move_list(vp_ui_t *ui, int dir)
         refresh_settings(ui);
         return;
     }
-    if (dir < 0 && old)
-        --ui->selected;
-    if (dir > 0 && old + 1 < ui->files.count)
-        ++ui->selected;
+    if (!ui->browse_model.files.count)
+        return;
+    if (dir < 0) {
+        size_t step = (size_t)(-dir);
+        ui->selected = old > step ? old - step : 0;
+    } else if (dir > 0) {
+        size_t step = (size_t)dir;
+        ui->selected = old + step < ui->browse_model.files.count ? old + step : ui->browse_model.files.count - 1;
+    }
     if (old != ui->selected)
         refresh_list(ui);
+}
+
+static void open_list_menu(vp_ui_t *ui)
+{
+    if (!ui->browse_model.files.count)
+        return;
+    bool zh = ui->font != NULL;
+    const char *items_zh[] = {"播放", "视频详情", "返回"};
+    const char *items_en[] = {"Play", "Details", "Back"};
+    epass_key_indicator_clear(&ui->indicator);
+    epass_popup_menu_open(&ui->popup_ui, file_name(ui, ui->selected),
+                          option_value(OPT_END, ui->opts.value[OPT_END], zh),
+                          zh ? items_zh : items_en, 3, 0, 0, 1);
+    show_scene(ui);
+}
+
+static void open_play_menu(vp_ui_t *ui)
+{
+    bool zh = ui->font != NULL;
+    bool is_paused = mediaplayer_get_paused(ui->mp);
+    const char *items_zh[] = {is_paused ? "继续播放" : "暂停播放",
+                              ui->menu ? "隐藏进度条" : "显示进度条",
+                              "返回"};
+    const char *items_en[] = {is_paused ? "Resume" : "Pause",
+                              ui->menu ? "Hide bar" : "Show bar",
+                              "Back"};
+    epass_key_indicator_clear(&ui->indicator);
+    epass_popup_menu_open(&ui->popup_ui, ui->current.name[0] ? ui->current.name : NULL,
+                          NULL, zh ? items_zh : items_en, 3, 0, 0, 2);
+    show_scene(ui);
+}
+
+static void handle_popup_result(vp_ui_t *ui, epass_dialog_result_t res)
+{
+    if (res < EPASS_DIALOG_ITEM_BASE) {
+        show_scene(ui);
+        return;
+    }
+    int idx = (int)res - EPASS_DIALOG_ITEM_BASE;
+    if (ui->popup_ui.tag == 1) {
+        if (idx == 0)
+            open_selected(ui, false);
+        else if (idx == 1)
+            open_subpage(ui, SHOW_INFO);
+    } else if (ui->popup_ui.tag == 2) {
+        if (idx == 0) {
+            commit_seek(ui);
+            mediaplayer_set_paused(ui->mp, !mediaplayer_get_paused(ui->mp));
+            update_progress(ui);
+        } else if (idx == 1) {
+            commit_seek(ui);
+            ui->volume_at = 0;
+            ui->menu = !ui->menu;
+            update_progress(ui);
+        }
+    }
+    show_scene(ui);
+}
+
+static void long_back(vp_ui_t *ui)
+{
+    ui->back_down = false;
+    ui->held = VP_KEY_NONE;
+    if (ui->playing) {
+        commit_seek(ui);
+        ui->volume_at = 0;
+    }
+    epass_key_indicator_clear(&ui->indicator);
+    epass_volume_overlay_show(&ui->volume_ui);
+    show_scene(ui);
 }
 
 static void long_confirm(vp_ui_t *ui)
@@ -550,18 +773,40 @@ static void long_confirm(vp_ui_t *ui)
     ui->confirm_down = false;
     ui->held = VP_KEY_NONE;
     if (!ui->playing) {
-        open_subpage(ui, SHOW_INFO);
+        if (!ui->settings && ui->browse_model.files.count)
+            open_list_menu(ui);
         return;
     }
     commit_seek(ui);
     ui->volume_at = 0;
-    epass_volume_overlay_show(&ui->volume_ui);
-    show_scene(ui);
+    open_play_menu(ui);
+}
+
+static void back_short_action(vp_ui_t *ui)
+{
+    if (ui->at_home)
+        ui->should_exit = true;
+    else if (!ui->playing) {
+        if (!ui->settings && !ui->subpage && ui->browse_model.browse_dir[0] && view_up(ui)) {
+            lv_label_set_text_static(ui->status, "");
+            refresh_list(ui);
+        } else
+            show_home(ui);
+    }
+    else if (ui->menu || ui->seeking) {
+        ui->menu = ui->seeking = false;
+        show_scene(ui);
+    } else
+        stop_playback(ui, false);
 }
 
 void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
 {
     int dir = ev->key == VP_KEY_PREV ? -1 : ev->key == VP_KEY_NEXT ? 1 : 0;
+    if (ev->repeat && dir && !ui->playing && !ui->settings && !ui->subpage) {
+        move_list(ui, dir * EPASS_BROWSE_REPEAT_STEP);
+        return;
+    }
     if (ev->repeat || ev->key < VP_KEY_PREV || ev->key > VP_KEY_BACK)
         return;
     hal_input_event_t e = {.key = (hal_key_t)(ev->key - VP_KEY_PREV), .pressed = ev->pressed};
@@ -570,18 +815,73 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
             show_scene(ui);
         return;
     }
+    if (ui->details_ui.visible) {
+        if (ui->font)
+            epass_key_indicator_event(&ui->indicator, &e,
+                                      dir ? (dir < 0 ? "向上滚动" : "向下滚动") : "返回",
+                                      dir ? "加速滚动" : NULL, HOLD_MS);
+        if (epass_details_handle_event(&ui->details_ui, &e) == EPASS_DIALOG_CANCEL)
+            show_scene(ui);
+        return;
+    }
+    if (ui->popup_ui.visible) {
+        if (ui->font)
+            epass_key_indicator_event(&ui->indicator, &e,
+                                      dir                       ? (dir < 0 ? "上一项" : "下一项")
+                                      : ev->key == VP_KEY_ENTER ? "确认"
+                                                                : "关闭菜单",
+                                      NULL, HOLD_MS);
+        epass_dialog_result_t r = epass_popup_menu_handle_event(&ui->popup_ui, &e);
+        if (r >= EPASS_DIALOG_ITEM_BASE || r == EPASS_DIALOG_CANCEL)
+            handle_popup_result(ui, r);
+        return;
+    }
     if (ui->at_home) {
         if (ui->font)
             epass_key_indicator_event(&ui->indicator, &e,
                                       dir                       ? (dir < 0 ? "上一项" : "下一项")
                                       : ev->key == VP_KEY_ENTER ? "打开"
                                                                 : "退出",
-                                      NULL, HOLD_MS);
+                                      ev->key == VP_KEY_BACK ? "调整音量" : NULL, HOLD_MS);
+        if (ev->key == VP_KEY_BACK) {
+            if (ev->pressed) {
+                ui->back_down = true;
+                ui->back_at = lv_tick_get();
+            } else if (ui->back_down) {
+                ui->back_down = false;
+                if (lv_tick_get() - ui->back_at >= CONFIRM_HOLD_MS)
+                    long_back(ui);
+                else
+                    back_short_action(ui);
+            }
+            return;
+        }
         if (ev->pressed)
             home_key(ui, ev->key, dir);
         return;
     }
     if (ui->subpage) {
+        if (ui->font) {
+            bool info = (ui->subpage == SHOW_INFO);
+            epass_key_indicator_event(&ui->indicator, &e,
+                                      dir                       ? (info ? "返回" : (dir < 0 ? "上一项" : "下一项"))
+                                      : ev->key == VP_KEY_ENTER ? (info ? "返回" : "播放")
+                                                                : "返回",
+                                      !info && ev->key == VP_KEY_BACK ? "调整音量" : NULL, HOLD_MS);
+        }
+        if (ev->key == VP_KEY_BACK && ui->subpage == SHOW_HISTORY) {
+            if (ev->pressed) {
+                ui->back_down = true;
+                ui->back_at = lv_tick_get();
+            } else if (ui->back_down) {
+                ui->back_down = false;
+                if (lv_tick_get() - ui->back_at >= CONFIRM_HOLD_MS)
+                    long_back(ui);
+                else
+                    sub_key(ui, ev->key, 0);
+            }
+            return;
+        }
         if (ev->pressed)
             sub_key(ui, ev->key, dir);
         return;
@@ -598,7 +898,8 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
                                                        : "返回";
         const char *hold = prompt                                     ? NULL
                            : dir                                      ? "连续选择"
-                           : ev->key == VP_KEY_ENTER && !ui->settings ? "详情"
+                           : ev->key == VP_KEY_ENTER && !ui->settings ? "文件操作"
+                           : ev->key == VP_KEY_BACK                   ? "调整音量"
                                                                       : NULL;
         epass_key_indicator_event(&ui->indicator, &e, action, hold,
                                   dir ? HOLD_MS : CONFIRM_HOLD_MS);
@@ -628,22 +929,22 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
     }
     if (ev->pressed && ev->key != VP_KEY_ENTER)
         ui->confirm_down = false;
+    if (ev->pressed && ev->key != VP_KEY_BACK)
+        ui->back_down = false;
     if (ev->key == VP_KEY_ENTER) {
         if (ev->pressed) {
             ui->held = VP_KEY_NONE;
-            if (ui->settings)
-                edit_option(ui);
-            else {
-                ui->confirm_at = lv_tick_get();
-                ui->confirm_down = true;
-            }
+            ui->confirm_at = lv_tick_get();
+            ui->confirm_down = true;
             return;
         }
         if (!ui->confirm_down)
             return;
         ui->confirm_down = false;
-        if (lv_tick_get() - ui->confirm_at >= CONFIRM_HOLD_MS)
+        if (!ui->settings && lv_tick_get() - ui->confirm_at >= CONFIRM_HOLD_MS)
             long_confirm(ui);
+        else if (ui->settings)
+            edit_option(ui);
         else if (!ui->playing)
             open_selected(ui, false);
         else if (ui->menu) {
@@ -657,6 +958,22 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
             update_progress(ui);
             show_scene(ui);
         }
+        return;
+    }
+    if (ev->key == VP_KEY_BACK) {
+        if (ev->pressed) {
+            ui->held = VP_KEY_NONE;
+            ui->back_at = lv_tick_get();
+            ui->back_down = true;
+            return;
+        }
+        if (!ui->back_down)
+            return;
+        ui->back_down = false;
+        if (lv_tick_get() - ui->back_at >= CONFIRM_HOLD_MS)
+            long_back(ui);
+        else
+            back_short_action(ui);
         return;
     }
     if (ev->pressed) {
@@ -673,15 +990,6 @@ void vp_ui_handle_key_event(vp_ui_t *ui, const vp_key_event_t *ev)
             return;
         }
         ui->held = VP_KEY_NONE;
-        if (ev->key == VP_KEY_BACK) {
-            if (!ui->playing)
-                show_home(ui);
-            else if (ui->menu || ui->seeking) {
-                ui->menu = ui->seeking = false;
-                show_scene(ui);
-            } else
-                stop_playback(ui, false);
-        }
         return;
     }
 
@@ -709,9 +1017,11 @@ static void on_finished(vp_ui_t *ui)
     if (!ui->external)
         clear_position(ui);
     ui->held = VP_KEY_NONE;
-    ui->confirm_down = ui->seeking = false;
+    ui->confirm_down = ui->back_down = ui->seeking = false;
     ui->volume_at = 0;
     epass_volume_overlay_hide(&ui->volume_ui);
+    epass_popup_menu_close(&ui->popup_ui);
+    epass_details_close(&ui->details_ui);
     unsigned mode = ui->opts.value[OPT_END];
     if (ui->external || mode == END_PAUSE) {
         ui->menu = true;
@@ -720,18 +1030,21 @@ static void on_finished(vp_ui_t *ui)
         return;
     }
     ui->menu = false;
-    if (mode == END_REPEAT_ONE || (mode == END_REPEAT_ALL && ui->files.count == 1)) {
+    size_t playable = playable_count(ui);
+    if (mode == END_REPEAT_ONE || (mode == END_REPEAT_ALL && playable <= 1)) {
         mediaplayer_set_paused(ui->mp, false);
         show_scene(ui);
         return;
     }
     /* Do not remember the rewind frame or ask for a bookmark on automatic advances. */
     ui->current = (vp_bookmark_t){0};
-    if (mode == END_LIST || (mode == END_NEXT && ui->selected + 1 >= ui->files.count)) {
+    size_t next = next_playable(ui, ui->selected, mode == END_REPEAT_ALL);
+    if (mode == END_LIST || (mode == END_NEXT && next == SIZE_MAX)) {
         stop_playback(ui, false);
         return;
     }
-    size_t next = (ui->selected + 1) % ui->files.count;
+    if (next == SIZE_MAX)
+        next = ui->selected;
     char path[PATH_MAX];
     int n = snprintf(path, sizeof path, VIDEO_DIR "/%s", file_name(ui, next));
     if (n < 0 || n >= (int)sizeof path || !vp_identify(&ui->current, path)) {
@@ -761,8 +1074,18 @@ void vp_ui_tick(vp_ui_t *ui)
         on_finished(ui);
         return;
     }
-    if (ui->confirm_down && now - ui->confirm_at >= CONFIRM_HOLD_MS)
+    if (ui->confirm_down && !ui->settings && now - ui->confirm_at >= CONFIRM_HOLD_MS)
         long_confirm(ui);
+    if (ui->back_down && now - ui->back_at >= CONFIRM_HOLD_MS)
+        long_back(ui);
+    if (ui->details_ui.visible) {
+        epass_details_tick(&ui->details_ui);
+        return;
+    }
+    if (ui->popup_ui.visible) {
+        epass_popup_menu_tick(&ui->popup_ui);
+        return;
+    }
     if (ui->volume_ui.visible) {
         epass_volume_overlay_tick(&ui->volume_ui);
         return;
@@ -835,6 +1158,62 @@ static lv_obj_t *bar(lv_obj_t *parent, int width, int height)
     return obj;
 }
 
+/* Match the recorder's 153 x 146 tiles without scaling a small font glyph. */
+static void icon_box(lv_layer_t *layer, int x, int y, int w, int h, int r, int scale,
+                     lv_color_t color)
+{
+    lv_draw_rect_dsc_t d;
+    lv_draw_rect_dsc_init(&d);
+    d.bg_color = color;
+    d.bg_opa = LV_OPA_COVER;
+    d.radius = r * scale;
+    lv_area_t area = {x, y, x + w * scale - 1, y + h * scale - 1};
+    lv_draw_rect(layer, &d, &area);
+}
+
+static void draw_home_icon(lv_event_t *event)
+{
+    lv_obj_t *tile = lv_event_get_target(event);
+    lv_layer_t *layer = lv_event_get_layer(event);
+    unsigned id = (uintptr_t)lv_event_get_user_data(event);
+    lv_area_t area;
+    lv_obj_get_coords(tile, &area);
+    int k = LV_MAX(1, (lv_area_get_width(&area) + 76) / 153);
+    int x = (area.x1 + area.x2) / 2, y = area.y1 + 54 * k;
+    lv_color_t ink = lv_color_hex(0x9bc8ff);
+    lv_color_t bg = lv_obj_get_style_bg_color(tile, LV_PART_MAIN);
+    if (id == HOME_FILES) {
+        icon_box(layer, x - 24 * k, y - 19 * k, 48, 38, 5, k, ink);
+        icon_box(layer, x - 15 * k, y - 15 * k, 30, 30, 2, k, bg);
+        for (int side = -1; side <= 1; side += 2)
+            for (int j = -1; j <= 1; ++j)
+                icon_box(layer, x + (side * 20 - 2) * k, y + (10 * j - 2) * k, 4, 5, 1, k, bg);
+    } else if (id == HOME_LAST) {
+        icon_box(layer, x - 23 * k, y - 23 * k, 46, 46, 23, k, ink);
+        icon_box(layer, x - 20 * k, y - 20 * k, 40, 40, 20, k, bg);
+    } else {
+        for (int j = -1; j <= 1; ++j) {
+            int cy = y + 15 * j * k;
+            if (id == HOME_HISTORY) {
+                icon_box(layer, x - 22 * k, cy - 3 * k, 7, 7, 3, k, ink);
+                icon_box(layer, x - 9 * k, cy - 2 * k, 31, 5, 2, k, ink);
+            } else {
+                icon_box(layer, x - 22 * k, cy - 2 * k, 44, 4, 2, k, ink);
+                icon_box(layer, x + (j ? -14 : 4) * k, cy - 5 * k, 10, 10, 5, k, ink);
+            }
+        }
+        return;
+    }
+    lv_draw_triangle_dsc_t play;
+    lv_draw_triangle_dsc_init(&play);
+    play.color = ink;
+    play.opa = LV_OPA_COVER;
+    play.p[0] = (lv_point_precise_t){x - 6 * k, y - 10 * k};
+    play.p[1] = (lv_point_precise_t){x + 11 * k, y};
+    play.p[2] = (lv_point_precise_t){x - 6 * k, y + 10 * k};
+    lv_draw_triangle(layer, &play);
+}
+
 vp_ui_t *vp_ui_create(vp_platform_t *platform, mediaplayer_t *mp, const char *path)
 {
     vp_ui_t *ui = calloc(1, sizeof(*ui));
@@ -870,28 +1249,25 @@ vp_ui_t *vp_ui_create(vp_platform_t *platform, mediaplayer_t *mp, const char *pa
                                     {"Recent", "最近播放"},
                                     {"Last video", "上次播放"},
                                     {"Settings", "设置"}};
-    static const char *const icons[] = {LV_SYMBOL_VIDEO, LV_SYMBOL_LIST, LV_SYMBOL_PLAY,
-                                        LV_SYMBOL_SETTINGS};
     int w = width * 153 / 360, h = height * 146 / 640;
     for (unsigned i = 0; i < HOME_COUNT; ++i) {
         lv_obj_t *tile = ui->tiles[i] = panel(ui->home, w, h);
         lv_obj_set_pos(tile, width * (20 + 167 * (i % 2)) / 360,
-                       height * (76 + 160 * (i / 2)) / 640);
+                       height * (92 + 160 * (i / 2)) / 640);
         lv_obj_set_style_radius(tile, 12, 0);
         lv_obj_set_style_border_color(tile, lv_color_hex(0x9bc8ff), 0);
-        lv_obj_t *icon = label(tile, icons[i]);
-        lv_obj_set_style_text_color(icon, lv_color_hex(0x9bc8ff), 0);
-        lv_obj_align(icon, LV_ALIGN_CENTER, 0, -h / 7);
+        lv_obj_add_event_cb(tile, draw_home_icon, LV_EVENT_DRAW_MAIN, (void *)(uintptr_t)i);
         lv_obj_t *title =
             epass_caption(tile, body, 0xffffff, 0, 0, w - 8, h / 4, names[i][ui->font != NULL]);
         lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(title, LV_ALIGN_CENTER, 0, h / 5);
+        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, h * 109 / 146);
     }
     ui->home_status = epass_caption(ui->home, mini, 0xb6beca, width / 20, height * 9 / 10,
                                     width * 9 / 10, height / 16, "");
     hide(ui->home, true);
     epass_picker_init(&ui->picker, screen, width, height, ui->font ? "视频播放器" : "Videos", body,
                       mini);
+    epass_browse_view_attach(&ui->browse, &ui->picker);
     ui->list = ui->picker.root;
     ui->status = ui->picker.status;
     for (int i = 0; i < OPT_COUNT; i++) {
@@ -904,6 +1280,8 @@ vp_ui_t *vp_ui_create(vp_platform_t *platform, mediaplayer_t *mp, const char *pa
     epass_choice_dialog_init(
         width, height, body, mini, &ui->prompt, &ui->title, &ui->value, &ui->desc,
         ui->font ? "1 / 2  切换    3  确认    4  取消" : "1 / 2  Select    3  OK    4  Back");
+    epass_popup_menu_init(&ui->popup_ui, width, height, body, mini);
+    epass_details_init(&ui->details_ui, width, height, body, mini);
     epass_key_indicator_init(&ui->indicator, body, mini);
     ui->subtitle = epass_caption(screen, body, 0xffffff, width / 40, height * 4 / 640,
                                  width * 19 / 20, height * 54 / 640, "");
@@ -924,31 +1302,45 @@ vp_ui_t *vp_ui_create(vp_platform_t *platform, mediaplayer_t *mp, const char *pa
     lv_obj_set_style_pad_top(ui->volume_hint, 7, 0);
 
     if (!path) {
-        ui->scan_failed = !epass_files_scan(&ui->files, VIDEO_DIR, accept_video);
+        epass_browse_model_init(&ui->browse_model);
+        epass_catalog_scan_options_t scan = {.accept = accept_video};
+        bool cached = epass_catalog_load(&ui->browse_model.catalog, VIDEO_DIR, VIDEO_INDEX);
+        bool scanned = epass_catalog_scan(&ui->browse_model.catalog, VIDEO_DIR, &scan);
+        if (scanned)
+            (void)epass_catalog_save(&ui->browse_model.catalog, VIDEO_INDEX);
+        ui->scan_failed = !scanned && !cached;
         if (ui->scan_failed)
             lv_label_set_text(ui->status,
                               ui->font ? "无法读取 /sd/video" : "Cannot read /sd/video");
-        else if (!ui->files.count)
+        else if (!view_enter(ui, "") || !ui->browse_model.files.count)
             lv_label_set_text(ui->status, ui->font ? "暂无视频" : "No videos");
         else if (ui->opts.value[OPT_RESUME] != RESUME_NEVER &&
                  vp_bookmark_read(LAST_VIDEO, &ui->saved)) {
-            for (size_t i = 0; i < ui->files.count; ++i) {
-                if (strcmp(ui->saved.name, file_name(ui, i)))
-                    continue;
-                char last[PATH_MAX];
-                snprintf(last, sizeof last, VIDEO_DIR "/%s", ui->saved.name);
-                if (vp_identify(&ui->current, last) && vp_same_file(&ui->current, &ui->saved))
-                    ui->selected = i;
-                else
-                    ui->saved = (vp_bookmark_t){0};
-                break;
+            char last[PATH_MAX], dir[PATH_MAX];
+            snprintf(last, sizeof last, VIDEO_DIR "/%s", ui->saved.name);
+            snprintf(dir, sizeof dir, "%s", ui->saved.name);
+            char *slash = strrchr(dir, '/');
+            if (slash)
+                *slash = 0;
+            else
+                dir[0] = 0;
+            if (vp_identify(&ui->current, last) && vp_same_file(&ui->current, &ui->saved) &&
+                view_enter(ui, dir)) {
+                for (size_t i = 0; i < ui->browse_model.files.count; ++i) {
+                    if (!row_is_dir(ui, i) && !strcmp(ui->saved.name, file_name(ui, i))) {
+                        ui->selected = i;
+                        break;
+                    }
+                }
+            } else {
+                ui->saved = (vp_bookmark_t){0};
             }
         }
     }
-    if (ui->files.count)
-        history_load(&ui->history, &ui->files);
-    if (ui->files.count)
-        lv_label_set_text(ui->status, ui->font ? "长按 3  查看详情" : "Hold 3 for details");
+    if (ui->browse_model.files.count)
+        history_load(&ui->history);
+    if (ui->browse_model.files.count)
+        lv_label_set_text_static(ui->status, "");
     refresh_list(ui);
     if (path)
         start_playback(ui, path);
@@ -965,6 +1357,8 @@ void vp_ui_destroy(vp_ui_t *ui)
         remember(ui);
     history_save(&ui->history);
     epass_volume_overlay_deinit(&ui->volume_ui);
+    epass_popup_menu_deinit(&ui->popup_ui);
+    epass_details_deinit(&ui->details_ui);
     epass_key_indicator_deinit(&ui->indicator);
     lv_obj_delete(ui->prompt);
     lv_obj_clean(lv_screen_active());
@@ -972,7 +1366,7 @@ void vp_ui_destroy(vp_ui_t *ui)
         lv_freetype_font_delete(ui->mini);
     if (ui->font)
         lv_freetype_font_delete(ui->font);
-    epass_files_clear(&ui->files);
+    epass_browse_model_clear(&ui->browse_model);
     free(ui->subtitles);
     free(ui);
 }

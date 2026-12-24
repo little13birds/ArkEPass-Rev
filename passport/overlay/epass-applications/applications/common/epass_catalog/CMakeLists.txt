@@ -1,0 +1,11 @@
+add_library(epass_catalog STATIC epass_catalog.c)
+target_include_directories(epass_catalog PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(epass_catalog PUBLIC c_std_11)
+target_compile_definitions(epass_catalog PRIVATE _FILE_OFFSET_BITS=64)
+target_compile_options(epass_catalog PRIVATE -Wall -Wextra -Wpedantic)
+
+if(BUILD_TESTING)
+  add_executable(epass_catalog_test tests/catalog_test.c)
+  target_link_libraries(epass_catalog_test PRIVATE epass_catalog)
+  add_test(NAME epass_catalog_test COMMAND epass_catalog_test)
+endif()

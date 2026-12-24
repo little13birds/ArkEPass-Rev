@@ -123,6 +123,49 @@ static void draw_debug(game_framebuffer_t *fb, const attitude_t *attitude, const
     centered(fb, 612, "4 BACK", 2, text);
 }
 
+static void draw_meter(game_framebuffer_t *fb, const imu_view_t *v)
+{
+    vec3_t t = v->tilt;
+    uint32_t ink = t.z < 0.5f ? axis_color[1] : axis_color[2];
+    char label[48];
+    centered(fb, 91, v->locked ? "HOLD" : v->relative ? "RELATIVE" : "LIVE", 2, ink);
+    if (v->tool == 1) {
+        for (int r = 36; r <= 144; r += 36) {
+            point_t last = {180 + r, 288};
+            for (int i = 1; i <= 72; ++i) {
+                float a = i * 0.08726646f;
+                point_t p = {180 + lroundf(r*cosf(a)), 288 + lroundf(r*sinf(a))};
+                line(fb, last, p, 0xff384c61, false);
+                last = p;
+            }
+        }
+        game_draw_rect(fb, 36, 288, 289, 1, muted);
+        game_draw_rect(fb, 180, 144, 1, 289, muted);
+        float k = 130 / fmaxf(15, hypotf(t.x, t.y));
+        int x = 180 + lroundf(t.x*k), y = 288 - lroundf(t.y*k);
+        if (t.z > 90)
+            centered(fb, 250, "FACE DOWN", 2, axis_color[0]);
+        else
+            for (int i = -12; i <= 12; ++i) {
+                int w = (int)sqrtf(144 - i*i);
+                game_draw_rect(fb, x-w, y+i, 2*w+1, 1, ink);
+            }
+    } else {
+        centered(fb, 182, "TILT  DEG", 2, muted);
+        snprintf(label, sizeof label, "%.1f", (double)t.z);
+        centered(fb, 241, label, 7, ink);
+        for (int i = 0; i <= 36; ++i)
+            game_draw_rect(fb, 36+i*8, 365, 2, i%9 ? 10 : 24, muted);
+        game_draw_rect(fb, 34+(int)(t.z*1.6f), 351, 5, 44, ink);
+    }
+    snprintf(label, sizeof label, "X %+.1f   Y %+.1f", (double)t.x, (double)t.y);
+    centered(fb, 462, label, 2, text);
+    centered(fb, 508, v->relative ? "RELATIVE ZERO" : "GRAVITY", 2, muted);
+    centered(fb, 554, v->locked ? "3 RESUME" : "3 HOLD", 2, text);
+    centered(fb, 578, v->relative ? "HOLD3 RESET" : "HOLD3 ZERO", 2, text);
+    centered(fb, 608, "1/2 TOOL    4 EXIT", 2, muted);
+}
+
 void imu_draw_scene(game_framebuffer_t *fb, const attitude_t *attitude,
                     const imu_view_t *view)
 {
@@ -134,7 +177,11 @@ void imu_draw_scene(game_framebuffer_t *fb, const attitude_t *attitude,
         draw_debug(fb, attitude, view);
         return;
     }
-    game_draw_text(fb, 24, 41, "IMU CUBE", 4, text);
+    centered(fb, 41, view->tool == 1 ? "LEVEL" : view->tool == 2 ? "INCLINE" : "IMU CUBE", 4, text);
+    if (view->tool && view->online && attitude->ready) {
+        draw_meter(fb, view);
+        return;
+    }
     const char *online = view->demo ? "SIMULATED INPUT"
                                     : view->online ? "IMU ONLINE" : "IMU OFFLINE";
     game_draw_text(fb, 24, 91, online, 2, view->online ? axis_color[1] : axis_color[0]);
@@ -176,6 +223,6 @@ void imu_draw_scene(game_framebuffer_t *fb, const attitude_t *attitude,
     snprintf(rec_status, sizeof(rec_status), "AUTO REC %s  %.1fX",
              view->auto_recenter ? "ON" : "OFF", (double)view->recenter_speed);
     centered(fb, 576, rec_status, 2, view->auto_recenter ? axis_color[1] : muted);
-    centered(fb, 598, "+/- SPD  3 REC  HOLD3 MODE", 2, text);
-    centered(fb, 618, "4 EXIT  HOLD4 DEBUG", 2, text);
+    centered(fb, 598, "1/2 TOOL   HOLD +/- SPD", 2, text);
+    centered(fb, 618, "3 REC  HOLD3 MODE  4 EXIT", 2, text);
 }

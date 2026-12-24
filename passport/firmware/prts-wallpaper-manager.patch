@@ -1,0 +1,287 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -285,6 +285,9 @@
+       "${PASSPORT_AUDIO_APP_SOURCE}/video_player/src/player"
+       "${audio_source}" "${PASSPORT_FAAD_BUILD}/include"
+       "${PASSPORT_AUDIO_APP_SOURCE}/imu_cube/src")
++    set(wp_storage "${PASSPORT_AUDIO_APP_SOURCE}/common/epass_storage")
++    target_sources(${name} PRIVATE "${wp_source}/wp_session.c" "${wp_storage}/epass_storage.c")
++    target_include_directories(${name} PRIVATE "${wp_storage}")
+     find_library(PASSPORT_TINYALSA tinyalsa REQUIRED)
+     target_link_libraries(${name} "${PASSPORT_FAAD_BUILD}/libfaad_fixed.a" ${PASSPORT_TINYALSA} m)
+     target_compile_definitions(${name} PRIVATE EPASS_WALLPAPER_AUDIO)
+--- a/src/prts/prts.h
++++ b/src/prts/prts.h
+@@ -55,6 +55,7 @@
+     PRTS_REQUEST_NONE = 0,
+     // 请求切换到指定干员
+     PRTS_REQUEST_SET_OPERATOR,
++    PRTS_REQUEST_USER_WALLPAPER,
+     // 请求重新从磁盘加载干员
+     PRTS_REQUEST_RELOAD_ASSETS
+ } prts_request_type_t;
+@@ -113,6 +114,10 @@
+ int prts_operators_reserve(prts_t* prts, int need);
+ 
+ void prts_request_set_operator(prts_t* prts,int operator_index);
++#ifdef EPASS_WALLPAPER_AUDIO
++void prts_choose_wallpaper(prts_t *prts, int index);
++bool prts_prepare_wallpaper_manager(prts_t *prts);
++#endif
+ void prts_request_reload_assets(prts_t* prts);
+ 
+ // 把 from 处干员移动到 to 处(仅改内存)。由 UI 线程在干员列表排序时直接调用。
+--- a/src/prts/prts.c
++++ b/src/prts/prts.c
+@@ -20,6 +20,9 @@
+ #include "utils/misc.h"
+ #include "utils/respath.h"
+ #include "ui/ipc_helper.h"
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "wp_session.h"
++#endif
+ 
+ extern settings_t g_settings;
+ 
+@@ -701,11 +704,18 @@
+     // 如果 这一次tick中 需要处理多个干员切换，我们只处理最后一次
+     // 以防止切换堆叠到一起的情况。
+     int target_operator_index = -1;
++#ifdef EPASS_WALLPAPER_AUDIO
++    bool user_selection = false;
++#endif
+ 
+     // 处理所有的对普瑞塞斯的请求。
+     while(spsc_bq_try_pop(&prts->req_queue, (void**)&req) == 0){
+         switch(req->type){
++            case PRTS_REQUEST_USER_WALLPAPER:
+             case PRTS_REQUEST_SET_OPERATOR:
++#ifdef EPASS_WALLPAPER_AUDIO
++                user_selection = req->type == PRTS_REQUEST_USER_WALLPAPER;
++#endif
+                 target_operator_index = req->operator_index;
+                 break;
+             case PRTS_REQUEST_RELOAD_ASSETS:
+@@ -714,6 +724,11 @@
+                     spsc_bq_push(&prts->req_queue, (void *)req);
+                     return;
+                 }
++                /* A scan invalidates any queued positional selection. */
++                target_operator_index = -1;
++#ifdef EPASS_WALLPAPER_AUDIO
++                user_selection = false;
++#endif
+                 prts_reload_assets(prts, false);
+                 // 素材回来了：若之前因片源丢失挂起，解除并重开当前干员。
+                 // 注意 reload 在旧干员 uuid 已不存在时内部已 switch_operator(0)，
+@@ -784,9 +799,21 @@
+         target_operator_index = get_switch_target_index(prts);
+     }
+ 
++    if (target_operator_index < 0 || target_operator_index >= prts->operator_count) {
++        settings_unlock(&g_settings);
++        return;
++    }
++#ifdef EPASS_WALLPAPER_AUDIO
++    wp_id_t selected;
++    if (user_selection) uuid_format(&prts->operators[target_operator_index].uuid,selected);
++#endif
+     switch_operator(prts, target_operator_index);
+ 
+     settings_unlock(&g_settings);
++#ifdef EPASS_WALLPAPER_AUDIO
++    if (user_selection && !wp_desktop_save(selected))
++        log_warn("could not save selected wallpaper");
++#endif
+ 
+     return;
+ }
+@@ -834,6 +861,35 @@
+     return 0;
+ }
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++static void wallpaper_snapshot(prts_t *prts, wp_session_t *s)
++{
++    _Static_assert(PRTS_OPERATORS_MAX <= WP_LIMIT,"wallpaper session too small");
++    memset(s,0,sizeof *s);
++    for (int i=0; i<prts->operator_count; ++i)
++        uuid_format(&prts->operators[i].uuid,s->order[i]);
++}
++
++bool prts_prepare_wallpaper_manager(prts_t *prts)
++{
++    if (!prts || prts->operator_index < 0 || prts->operator_index >= prts->operator_count)
++        return false;
++    wp_session_t s;
++    wallpaper_snapshot(prts,&s);
++    strcpy(s.current,s.order[prts->operator_index]);
++    return wp_session_begin(&s);
++}
++
++void prts_choose_wallpaper(prts_t *prts, int index)
++{
++    if (index < 0 || index >= prts->operator_count) return;
++    prts_request_t *req = malloc(sizeof *req);
++    if (!req) return;
++    *req = (prts_request_t){.type=PRTS_REQUEST_USER_WALLPAPER,.operator_index=index,.on_heap=true};
++    spsc_bq_push(&prts->req_queue,req);
++}
++#endif
++
+ void prts_init(prts_t* prts, overlay_t* overlay){
+     log_info("==> PRTS Initializing...");
+     prts->overlay = overlay;
+@@ -853,7 +909,12 @@
+     // 进行第一次干员切换
+     prts->state = PRTS_STATE_IDLE;
+     prts->operator_index = 0;
+-    switch_operator(prts, 0);
++#ifdef EPASS_WALLPAPER_AUDIO
++    wp_session_t available;
++    wallpaper_snapshot(prts,&available);
++    prts->operator_index = wp_desktop_resume(&available);
++#endif
++    if (prts->operator_count) switch_operator(prts, prts->operator_index);
+     
+     prts_timer_create(
+         &prts->timer_handle, 
+--- a/src/apps/apps.c
++++ b/src/apps/apps.c
+@@ -1,4 +1,7 @@
+ #include "apps.h"
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "wp_session.h"
++#endif
+ #include "utils/log.h"
+ #include "utils/timer.h"
+ #include "utils/compat.h"
+@@ -388,6 +391,16 @@
+     if (app->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) {
+         return -1;
+     } else if (app->type == APP_TYPE_FOREGROUND) {
++#ifdef EPASS_WALLPAPER_AUDIO
++        wp_id_t id;
++        uuid_format(&app->uuid,id);
++        if (app->source == APP_SOURCE_NAND && !strcmp(id,WP_MANAGER_UUID)) {
++            if (!prts_prepare_wallpaper_manager(apps->prts)) return -1;
++            int rc = launch_app_foreground(app->executable_path,app->app_dir,NULL);
++            if (rc) wp_session_clear();
++            return rc;
++        }
++#endif
+         return launch_app_foreground(app->executable_path, app->app_dir, NULL);
+     }
+     return -1;
+--- a/src/ui_screens/ui_backend.h
++++ b/src/ui_screens/ui_backend.h
+@@ -64,6 +64,9 @@
+ int  ui_backend_oplist_current(void);
+ // 选中干员 (设备=prts_request_set_operator)。调用方随后切到 spinner。
+ void ui_backend_oplist_select(int idx);
++#ifdef EPASS_WALLPAPER_AUDIO
++int ui_backend_wallpaper_manager(void);
++#endif
+ // 重新加载干员素材 (设备=prts_request_reload_assets)。调用方随后切到 spinner。
+ void ui_backend_oplist_refresh(void);
+ // 排序：把 from 处干员移动到 to 处 (设备=prts_move_operator，仅改内存，即时生效)。
+--- a/src/ui_screens/platform/ui_backend_device.c
++++ b/src/ui_screens/platform/ui_backend_device.c
+@@ -380,7 +380,11 @@
+ int ui_backend_oplist_current(void) { return s_prts ? s_prts->operator_index : 0; }
+ void ui_backend_oplist_select(int idx)
+ {
++#ifdef EPASS_WALLPAPER_AUDIO
++    if (s_prts) prts_choose_wallpaper(s_prts, idx);
++#else
+     if (s_prts) prts_request_set_operator(s_prts, idx);
++#endif
+ }
+ void ui_backend_oplist_refresh(void)
+ {
+@@ -426,6 +430,20 @@
+     else                                out->state = UI_APP_FG;
+     return true;
+ }
++#ifdef EPASS_WALLPAPER_AUDIO
++#include "wp_session.h"
++int ui_backend_wallpaper_manager(void)
++{
++    uuid_t id;
++    if (!s_apps || uuid_parse(WP_MANAGER_UUID,&id)) return -1;
++    for (int i=0; i<s_apps->app_count; ++i) {
++        app_entry_t *a = &s_apps->apps[i];
++        if (a->type == APP_TYPE_FOREGROUND && a->source == APP_SOURCE_NAND &&
++            uuid_compare(&a->uuid,&id)) return i;
++    }
++    return -1;
++}
++#endif
+ void ui_backend_applist_select(int idx)
+ {
+     if (!s_apps || idx < 0 || idx >= s_apps->app_count) return;
+--- a/src/ui_screens/screens/screen_oplist.c
++++ b/src/ui_screens/screens/screen_oplist.c
+@@ -23,6 +23,7 @@
+ 
+ static struct {
+     lv_obj_t     *scroll;   // 滚动容器(承载所有槽位)
++    lv_obj_t     *manage_btn;
+     lv_obj_t     *menu_btn;
+     lv_obj_t     *refresh_btn;
+     oplist_slot_t slots[UI_OPLIST_VISIBLE_SLOTS];
+@@ -39,6 +40,14 @@
+ static void update_visible_range(int new_start);
+ static void refocus_op(int op_index);
+ 
++#ifdef EPASS_WALLPAPER_AUDIO
++static void on_manage(lv_event_t *e)
++{
++    (void)e;
++    int idx = ui_backend_wallpaper_manager();
++    if (idx >= 0) ui_backend_applist_select(idx);
++}
++#endif
+ static void on_menu(lv_event_t *e)    { (void)e; screen_show(SCREEN_MAINMENU); }
+ static void on_refresh(lv_event_t *e)
+ {
+@@ -273,7 +282,7 @@
+     lv_group_t *g = screens_group();
+     if (!g) return;
+     lv_group_remove_all_objs(g);
+-    lv_group_set_wrap(g, false);
++    lv_group_set_wrap(g, self.manage_btn != NULL);
+     lv_group_set_editing(g, false);
+ 
+     if (self.total > 0 &&
+@@ -285,6 +294,10 @@
+         if (self.slots[i].op_index >= 0) lv_group_add_obj(g, self.slots[i].btn);
+     lv_group_add_obj(g, self.refresh_btn);
+     lv_group_add_obj(g, self.menu_btn);
++    if (self.manage_btn) {
++        lv_group_add_obj(g,self.manage_btn);
++        add_style_focus(self.manage_btn);
++    }
+     add_style_focus(self.refresh_btn);
+     add_style_focus(self.menu_btn);
+ 
+@@ -331,8 +344,17 @@
+         update_visible_range(0);
+     }
+ 
+-    self.refresh_btn = ui_text_button(root, 17, 327, 159, 51, UI_SEM_SUCCESS, "刷新列表", on_refresh);
+-    self.menu_btn    = ui_text_button(root, 187, 327, 157, 51, UI_SEM_DEFAULT, "主菜单", on_menu);
++#ifdef EPASS_WALLPAPER_AUDIO
++    if (ui_backend_wallpaper_manager() >= 0) {
++        self.refresh_btn = ui_small_text_button(root, 15, 327, 104, 51, UI_SEM_SUCCESS, "刷新列表", on_refresh);
++        self.menu_btn = ui_small_text_button(root, 127, 327, 96, 51, UI_SEM_DEFAULT, "主菜单", on_menu);
++        self.manage_btn = ui_small_text_button(root, 231, 327, 114, 51, UI_SEM_DEFAULT, "壁纸管理", on_manage);
++    } else
++#endif
++    {
++        self.refresh_btn = ui_text_button(root, 17, 327, 159, 51, UI_SEM_SUCCESS, "刷新列表", on_refresh);
++        self.menu_btn    = ui_text_button(root, 187, 327, 157, 51, UI_SEM_DEFAULT, "主菜单", on_menu);
++    }
+ 
+     lv_obj_add_event_cb(root, on_load_start, LV_EVENT_SCREEN_LOAD_START, NULL);
+     return root;

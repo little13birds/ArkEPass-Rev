@@ -1,4 +1,5 @@
 #pragma once
+#include "epass_theme.h"
 #include <lvgl.h>
 static inline lv_obj_t *epass_caption(lv_obj_t *parent, const lv_font_t *f, uint32_t color, int x,
                                       int y, int w, int h, const char *text)
@@ -34,10 +35,10 @@ static inline void epass_choice_dialog_init(int w, int h, const lv_font_t *body,
                                              lv_obj_t **title, lv_obj_t **value, lv_obj_t **desc, const char *instructions)
 {
     (*overlay) = epass_panel(lv_layer_top(), (w * 40 / 360), (h * 180 / 640), (w * 280 / 360),
-                             (h * 200 / 640), (w * 12 / 360), 0x26282c);
+                             (h * 200 / 640), (w * 10 / 360), EPASS_COL_CARD);
     lv_obj_set_height((*overlay), LV_SIZE_CONTENT);
     lv_obj_set_style_border_width((*overlay), 1, 0);
-    lv_obj_set_style_border_color((*overlay), lv_color_hex(0x454a54), 0);
+    lv_obj_set_style_border_color((*overlay), lv_color_hex(EPASS_COL_CARD_BORDER), 0);
     lv_obj_set_flex_flow((*overlay), LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align((*overlay), LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
@@ -53,7 +54,7 @@ static inline void epass_choice_dialog_init(int w, int h, const lv_font_t *body,
     lv_obj_set_style_text_align((*title), LV_TEXT_ALIGN_CENTER, 0);
 
     lv_obj_t *val_pill =
-        epass_panel((*overlay), 0, 0, (w * 248 / 360), (h * 44 / 640), (w * 8 / 360), 0x3584e4);
+        epass_panel((*overlay), 0, 0, (w * 248 / 360), (h * 44 / 640), (w * 8 / 360), EPASS_COL_BTN_FOCUS);
     (*value) = epass_caption(val_pill, body, 0xffffff, (w * 8 / 360), (h * 8 / 640),
                              (w * 232 / 360), (h * 28 / 640), "");
     lv_obj_set_style_text_align((*value), LV_TEXT_ALIGN_CENTER, 0);

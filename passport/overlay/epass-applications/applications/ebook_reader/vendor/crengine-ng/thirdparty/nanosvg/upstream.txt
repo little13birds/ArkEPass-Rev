@@ -1,0 +1,3 @@
+URL: https://github.com/memononen/nanosvg.git
+commit: 239e102ec2c691f2902e20ace2ed36ee4a35cfe6
+Date: Thu Jul 9 23:07:20 2026 +0200

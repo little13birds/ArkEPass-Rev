@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "app_ver": 3,
+  "name": "复古模拟器",
+  "uuid": "8feaf676-8957-4c23-87d0-a097b9b92f11",
+  "description": "四键虚拟手柄操作 Game Boy / Game Boy Color、NES 与 GBA（gpSP 实验核心），支持 48kHz 音频。",
+  "icon": "icon.png",
+  "executable": {
+    "file": "emulator"
+  },
+  "type": "fg",
+  "screens": [
+    "360x640"
+  ]
+}

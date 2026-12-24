@@ -10,7 +10,7 @@ int wp_vdec_init(wp_vdec_t **out_v, hal_display_t *drm,
 void wp_vdec_destroy(wp_vdec_t *v);
 
 /* initial_angle < 0 selects 90 when display_w > display_h, else 0. */
-int wp_vdec_open(wp_vdec_t *v, const char *mp4_path, int initial_angle);
+int wp_vdec_open(wp_vdec_t *v, const char *mp4_path, int initial_angle, unsigned expected_frames);
 void wp_vdec_close(wp_vdec_t *v);
 
 /* Decode and flip an IDR grid frame synchronously onto HAL_DISPLAY_LAYER_VIDEO. */

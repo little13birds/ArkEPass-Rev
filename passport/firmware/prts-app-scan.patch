@@ -1,0 +1,220 @@
+--- a/src/apps/apps_cfg_parse.c
++++ b/src/apps/apps_cfg_parse.c
+@@ -11,6 +11,24 @@
+ #include <dirent.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
++#include <unistd.h>
++#include <errno.h>
++#include <stdio.h>
++
++static char scan_error[320];
++const char *passport_scan_error(void) { return scan_error; }
++
++static void passport_reject(apps_t *apps, const char *dir, const char *why, int err)
++{
++    char reason[168];
++    if (err)
++        snprintf(reason, sizeof reason, "%s (errno %d)", why, err);
++    else
++        snprintf(reason, sizeof reason, "%s", why);
++    if (!scan_error[0])
++        snprintf(scan_error, sizeof scan_error, "%.127s\n%s", dir, reason);
++    parse_log_file(apps->parse_log_f, dir, reason, PARSE_LOG_ERROR);
++}
+ 
+ 
+ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_source_t source,int index);
+@@ -42,7 +60,7 @@
+     size_t json_len = 0;
+     char* buf = read_file_all(config_path, &json_len);
+     if (!buf) {
+-        parse_log_file(apps->parse_log_f, app_dir, APPS_CONFIG_FILENAME "不存在或读取失败", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, APPS_CONFIG_FILENAME "不存在或读取失败", errno);
+         return -1;
+     }
+ 
+@@ -50,14 +68,14 @@
+     cJSON* json = cJSON_Parse(buf);
+     free(buf);
+     if (!json) {
+-        parse_log_file(apps->parse_log_f, app_dir, APPS_CONFIG_FILENAME "解析失败", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, APPS_CONFIG_FILENAME "解析失败", 0);
+         return -1;
+     }
+ 
+     // 验证版本
+     int version = json_get_int(json, "version", -1);
+     if (version != APPS_CONFIG_VERSION) {
+-        parse_log_file(apps->parse_log_f, app_dir,  "版本不匹配", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "版本不匹配", 0);
+         cJSON_Delete(json);
+         return -1;
+     }
+@@ -74,12 +92,12 @@
+ 
+     const char *uuid_str = json_get_string(json, "uuid");
+     if (!uuid_str || uuid_str[0] == '\0') {
+-        parse_log_file(apps->parse_log_f, app_dir, "缺少字段 uuid", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "缺少字段 uuid", 0);
+         cJSON_Delete(json);
+         return -1;
+     }
+     if (uuid_parse(uuid_str, &app->uuid) != 0) {
+-        parse_log_file(apps->parse_log_f, app_dir, "uuid 解析失败", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "uuid 解析失败", 0);
+         cJSON_Delete(json);
+         return -1;
+     }
+@@ -96,7 +114,7 @@
+     }
+ 
+     if (!exec_file || exec_file[0] == '\0') {
+-        parse_log_file(apps->parse_log_f, app_dir, "缺少可执行文件", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "缺少可执行文件", 0);
+         cJSON_Delete(json);
+         return -1;
+     }
+@@ -106,14 +124,17 @@
+ 
+     // 验证可执行文件存在
+     if (!file_exists_readable(app->executable_path)) {
+-        parse_log_file(apps->parse_log_f, app_dir, "可执行文件不存在", PARSE_LOG_ERROR);
+-        cJSON_Delete(json);
+-        return -1;
+-    }
+-
+-    // 添加执行权限
+-    if (chmod(app->executable_path, 0755) != 0) {
+-        parse_log_file(apps->parse_log_f, app_dir, "添加执行权限失败", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "可执行文件不存在", errno);
++        cJSON_Delete(json);
++        return -1;
++    }
++
++    /* chmod even to the same mode can copy a lower executable into
++     * persistent OverlayFS. Never mutate an already runnable file. */
++    if (access(app->executable_path, X_OK) != 0 &&
++        (errno != EACCES || chmod(app->executable_path, 0755) != 0 ||
++         access(app->executable_path, X_OK) != 0)) {
++        passport_reject(apps, app_dir, "添加执行权限失败", errno);
+         cJSON_Delete(json);
+         return -1;
+     }
+@@ -131,13 +152,13 @@
+             app->type = APP_TYPE_FOREGROUND_EXTENSION_ONLY;
+         }
+         else{
+-            parse_log_file(apps->parse_log_f, app_dir, "type 不合法", PARSE_LOG_ERROR);
++            passport_reject(apps, app_dir, "type 不合法", 0);
+             cJSON_Delete(json);
+             return -1;
+         }
+     }
+     else{
+-        parse_log_file(apps->parse_log_f, app_dir, "缺少字段 type", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "缺少字段 type", 0);
+         cJSON_Delete(json);
+         return -1;
+     }
+@@ -167,19 +188,19 @@
+ #endif
+             }
+             else{
+-                parse_log_file(apps->parse_log_f, app_dir, "screens 数组元素不合法", PARSE_LOG_ERROR);
++                passport_reject(apps, app_dir, "screens 数组元素不合法", 0);
+                 cJSON_Delete(json);
+                 return -1;
+             }
+         }
+     }
+     else{
+-        parse_log_file(apps->parse_log_f, app_dir, "缺少字段 screens", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "缺少字段 screens", 0);
+         cJSON_Delete(json);
+         return -1;
+     }
+     if (!screen_match_this_build) {
+-        parse_log_file(apps->parse_log_f, app_dir, "此应用screen不兼容当前固件配置", PARSE_LOG_ERROR);
++        passport_reject(apps, app_dir, "此应用screen不兼容当前固件配置", 0);
+         cJSON_Delete(json);
+         return -1;
+     }
+@@ -226,14 +247,24 @@
+ int apps_cfg_scan(apps_t *apps,char* dirpath,app_source_t source){
+     int error_cnt = 0;
+     char path[128];
++    if (source == APP_SOURCE_NAND) scan_error[0] = 0;
+     DIR *dir = opendir(dirpath);
+     if (!dir) {
+-        parse_log_file(apps->parse_log_f, dirpath, "无法打开应用目录", PARSE_LOG_WARN);
++        if (source == APP_SOURCE_NAND)
++            passport_reject(apps, dirpath, "无法打开应用目录", errno);
++        else
++            parse_log_file(apps->parse_log_f, dirpath, "无法打开应用目录", PARSE_LOG_WARN);
+         return 0;
+     }
+ 
+     struct dirent *entry;
+-    while ((entry = readdir(dir)) != NULL){
++    for (;;) {
++        errno = 0;
++        entry = readdir(dir);
++        if (!entry) {
++            if (errno) passport_reject(apps, dirpath, "应用目录读取失败", errno);
++            break;
++        }
+         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+             continue;
+         }
+--- a/src/ui_screens/ui_backend.h
++++ b/src/ui_screens/ui_backend.h
+@@ -81,6 +81,7 @@
+     bool           sd;
+ } ui_app_entry_t;
+ int  ui_backend_applist_count(void);
++const char *ui_backend_applist_error(void);
+ bool ui_backend_applist_get(int idx, ui_app_entry_t *out);
+ // 选中应用 (设备=按 type 启动/切后台/告警)。调用方随后切到 spinner。
+ void ui_backend_applist_select(int idx);
+--- a/src/ui_screens/platform/ui_backend_device.c
++++ b/src/ui_screens/platform/ui_backend_device.c
+@@ -396,6 +396,22 @@
+ }
+ 
+ // ================= 应用列表 (原 actions_apps.c) =================
++#include <sys/statvfs.h>
++extern const char *passport_scan_error(void);
++const char *ui_backend_applist_error(void)
++{
++    static char text[480];
++    const char *first = passport_scan_error();
++    struct statvfs fs;
++    if (!s_apps) return "启动器尚未就绪";
++    if (!statvfs("/overlay", &fs)) {
++        unsigned long long kb = (unsigned long long)fs.f_bavail * fs.f_frsize / 1024;
++        snprintf(text, sizeof text, "应用列表为空\n%s\n可写区剩余 %llu KiB",
++                 *first ? first : "/app 未发现有效目录", kb);
++        return text;
++    }
++    return *first ? first : "/app 未发现有效目录";
++}
+ int ui_backend_applist_count(void) { return s_apps ? s_apps->app_count : 0; }
+ void ui_backend_reload_applist(void) { if (s_apps) apps_reload(s_apps); }
+ bool ui_backend_applist_get(int idx, ui_app_entry_t *out)
+--- a/src/ui_screens/screens/screen_applist.c
++++ b/src/ui_screens/screens/screen_applist.c
+@@ -216,9 +216,11 @@
+ 
+     if (self.total == 0) {
+         lv_obj_t *empty = lv_label_create(root);
+-        lv_obj_set_pos(empty, S(67), S(203));
++        lv_obj_set_pos(empty, S(20), S(115));
++        lv_obj_set_width(empty, S(320));
+         add_style_label_large(empty);
+-        lv_label_set_text(empty, "设备内没有应用程序\n请将程序安装到\n/app");
++        lv_label_set_long_mode(empty, LV_LABEL_LONG_WRAP);
++        lv_label_set_text(empty, ui_backend_applist_error());
+     } else {
+         self.scroll = lv_obj_create(root);
+         lv_obj_set_pos(self.scroll, 0, S(40));

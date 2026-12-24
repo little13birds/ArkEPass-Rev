@@ -1,11 +1,11 @@
 {
   "version": 2,
-  "app_ver": 11,
+  "app_ver": 23,
   "name": "音乐播放器",
   "uuid": "01fdbddb-4d5d-40af-b9c4-d5d3616a6d0a",
   "description": "音乐播放器，支持四键导航、标签、封面、歌词和播放队列。",
   "icon": "icon.png",
-  "executable": {"file": "sonix_music-v11"},
+  "executable": {"file": "sonix_music-v23"},
   "type": "fg",
   "extensions": [".wav", ".mp3", ".flac", ".ogg"],
   "screens": ["360x640", "480x854", "720x1280"]

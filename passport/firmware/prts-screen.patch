@@ -1,0 +1,33 @@
+--- a/src/driver/key_enc_evdev.c
++++ b/src/driver/key_enc_evdev.c
+@@ -210,6 +210,30 @@
+             if(in.type != EV_KEY || in.value == 2) {
+                 continue;
+             }
++            /* Short KEY_0 is owned by passport-screen. A held key on the
++             * desktop keeps the original shutdown confirmation on release. */
++            if (in.code == KEY_0) {
++                static uint64_t down[KEY_ENC_EVDEV_MAX_FDS];
++                uint64_t t = (uint64_t)in.input_event_sec * 1000000ULL + in.input_event_usec;
++                if (in.value == 1) down[i] = t;
++                else {
++                    uint64_t begin = down[i];
++                    down[i] = 0;
++                    if (begin && t >= begin + 800000 && t - begin < 10000000) {
++                        int power = open("/sys/class/backlight/backlight/bl_power", O_RDONLY);
++                        char state = 0;
++                        if (power >= 0) {
++                            if (read(power, &state, 1) != 1) state = 0;
++                            close(power);
++                        }
++                        if (state == '0') {
++                            queue_push(ctx, LV_KEY_END, true);
++                            queue_push(ctx, LV_KEY_END, false);
++                        }
++                    }
++                }
++                continue;
++            }
+             int key = key_enc_evdev_process_key(in.code);
+             if(key == 0) {
+                 continue;

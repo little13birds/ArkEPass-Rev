@@ -22,6 +22,7 @@ const char *group_kind_title(music_group_kind_t kind)
     case MUSIC_GROUP_ARTIST: return "艺人";
     case MUSIC_GROUP_ALBUM_ARTIST: return "专辑艺人";
     case MUSIC_GROUP_GENRE: return "流派";
+    case MUSIC_GROUP_PLAYLIST: return "本地歌单";
     case MUSIC_GROUP_YEAR: return "年份";
     default: return "分类";
     }
@@ -235,8 +236,8 @@ static bool active_cursor_view(sonix_app_t *app, cursor_view_t *out)
     }
     if (app->exit_open) {
         *out = (cursor_view_t){
-            .count = 2u,
-            .current = group_focused_idx_objs(app->nav.group, app->exit_btns, 2u),
+            .count = app->exit_count,
+            .current = group_focused_idx_objs(app->nav.group, app->exit_btns, app->exit_count),
             .interval_ms = 180u,
             .tiers = single_tiers,
             .tier_count = 1u,

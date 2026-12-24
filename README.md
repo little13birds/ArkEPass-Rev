@@ -14,10 +14,12 @@
 | <img src="passport/overlay/epass-applications/applications/sonix_music/icon.png" width="44" height="44" alt=""> | [音乐播放器](passport/overlay/epass-applications/applications/sonix_music/) | 曲库与收藏、拼音和罗马音搜索、歌词、AB 循环 |
 | <img src="passport/overlay/epass-applications/applications/video_player/icon.png" width="44" height="44" alt=""> | [视频播放器](passport/overlay/epass-applications/applications/video_player/) | 硬件解码、最近播放、断点续播、外挂 SRT 字幕 |
 | <img src="passport/overlay/epass-applications/applications/recorder/icon.png" width="44" height="44" alt=""> | [录音机](passport/overlay/epass-applications/applications/recorder/) | 实时波形、预录、定时分段、WAV 保存与试听 |
-| <img src="passport/overlay/epass-applications/applications/imu_cube/icon.png" width="44" height="44" alt=""> | [姿态立方体](passport/overlay/epass-applications/applications/imu_cube/) | 转动设备观察三轴姿态，查看传感器数据 |
-| <img src="passport/overlay/epass-applications/applications/wallpaper_3d/icon.png" width="44" height="44" alt=""> | [动态壁纸](passport/overlay/epass-applications/applications/wallpaper_3d/) | 用倾斜角度控制视差，支持自动回正 |
+| <img src="passport/overlay/epass-applications/applications/imu_cube/icon.png" width="44" height="44" alt=""> | [姿态工具](passport/overlay/epass-applications/applications/imu_cube/) | 转动设备观察三轴姿态，查看传感器数据与校准 |
+| <img src="passport/overlay/epass-applications/applications/wallpaper_3d/icon.png" width="44" height="44" alt=""> | [壁纸管理](passport/overlay/epass-applications/applications/wallpaper_3d/) | 统一管理视差与视频壁纸，支持预览与桌面应用 |
+| <img src="passport/overlay/epass-applications/applications/ebook_reader/icon.png" width="44" height="44" alt=""> | [电子书阅读器](passport/overlay/epass-applications/applications/ebook_reader/) | crengine-ng 排版、书架与书签、进度编辑与插图查看 |
+| <img src="passport/overlay/epass-applications/applications/emulator/icon.png" width="44" height="44" alt=""> | [复古模拟器](passport/overlay/epass-applications/applications/emulator/) | GB/GBC、NES、GBA 模拟运行，48 kHz 音频输出与存档 |
 
-在列表里按 **1 / 2** 移动，**3** 确认，**4** 返回。把歌曲放在 `/sd/music/`，视频放在 `/sd/video/`。同名的 `demo.mp4` 和 `demo.srt` 放到一起即可加载字幕。录音保存在 `/sd/recordings/`。
+在列表里按 **1 / 2** 移动，**3** 确认，**4** 返回。把歌曲放在 `/sd/music/`，视频放在 `/sd/video/`，电子书放在 `/sd/ebook/`，ROM 放在 `/sd/roms/`。同名的 `demo.mp4` 和 `demo.srt` 放到一起即可加载字幕。录音保存在 `/sd/recordings/`。
 
 ## 选哪一版板子
 
@@ -32,7 +34,7 @@
 
 ## 当前进度
 
-本仓库提供 PCB、BOM 和固件源码。两版 NAND 镜像已在现有构建环境完成打包校验，仓库未附预编译镜像。实机上首次进入录音或切换到试听时可能听到轻微咔哒声，原因仍在排查。
+本仓库提供 PCB、BOM 和固件源码，已同步电子书阅读器（`ebook_reader-v2`）、复古模拟器（`emulator` app_ver 3）以及统一 UI/菜单/弹窗后的媒体与工具应用。两版 NAND 镜像已在现有构建环境完成打包校验，仓库未附预编译镜像。实机上首次进入录音或切换到试听时可能听到轻微咔哒声，模拟器音量控制与部分待修项仍在迭代中。
 
 ## 项目来源
 

@@ -20,6 +20,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_library(lvgl INTERFACE)
   target_link_libraries(lvgl INTERFACE PkgConfig::LVGL)
   add_subdirectory(../../hal hal)
+  add_subdirectory(../common/epass_storage storage)
+  add_subdirectory(../common/epass_nav nav)
   include(CTest)
 endif()
 
@@ -30,6 +32,9 @@ add_executable(wallpaper_3d
   src/main.c
   src/platform.c
   src/wp_library.c
+  src/asset/wp_asset.c
+  src/asset/wp_session.c
+  vendor/cjson/cJSON.c
   src/wp_vdec.c
   "${IMU_DIR}/attitude.c"
   "${IMU_DIR}/sensor.c"
@@ -44,11 +49,12 @@ add_executable(wallpaper_3d
   "${VP_DIR}/utils/misc.c"
 )
 
-set_target_properties(wallpaper_3d PROPERTIES OUTPUT_NAME wallpaper_3d-v4)
+set_target_properties(wallpaper_3d PROPERTIES OUTPUT_NAME wallpaper_3d-v7)
 target_compile_features(wallpaper_3d PRIVATE c_std_11)
 
 target_include_directories(wallpaper_3d PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cjson"
   "${IMU_DIR}"
   "${VP_DIR}"
   ${LIBDRM_INCLUDE_DIRS}
@@ -60,6 +66,8 @@ target_compile_options(wallpaper_3d PRIVATE
 )
 
 target_link_libraries(wallpaper_3d PRIVATE
+  epass_nav
+  epass_storage
   hal_display
   hal_input
   lvgl
@@ -70,8 +78,8 @@ target_link_libraries(wallpaper_3d PRIVATE
 )
 
 install(TARGETS wallpaper_3d
-  DESTINATION wallpaper_3d-v4
+  DESTINATION wallpaper_3d-v7
   COMPONENT applications)
 install(FILES appconfig.json icon.png
-  DESTINATION wallpaper_3d-v4
+  DESTINATION wallpaper_3d-v7
   COMPONENT applications)

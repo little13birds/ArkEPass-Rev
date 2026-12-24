@@ -1,4 +1,5 @@
 #include "video_audio.h"
+#include "../../../common/epass_storage/epass_audio_focus.h"
 
 #include "aac_m4a.h"
 #include "gain.h"
@@ -21,6 +22,7 @@ struct vp_audio {
     FILE *file;
     aac_m4a_t decoder;
     struct pcm *pcm;
+    int focus_fd;
     pthread_t worker;
     bool repeat, reusable;
     atomic_int *paused;
@@ -33,12 +35,14 @@ struct vp_audio {
  * never participate, so switching to a different app releases the device. */
 static bool retain_output;
 static struct pcm *idle_output;
+static int idle_focus = -1;
 void vp_audio_set_session(bool enabled)
 {
     retain_output = enabled;
     if (!enabled && idle_output) {
         pcm_close(idle_output);
         idle_output = NULL;
+        epass_audio_release(&idle_focus);
     }
 }
 
@@ -233,6 +237,7 @@ static vp_audio_t *open_audio(const char *path, atomic_int *paused, atomic_uint 
     vp_audio_t *audio = calloc(1, sizeof(*audio));
     if (!audio)
         return NULL;
+    audio->focus_fd = -1;
     audio->file = fopen(path, "rb");
     unsigned rate = 0;
     if (!audio->file || !aac_m4a_open(&audio->decoder, audio->file, true, &rate))
@@ -241,8 +246,13 @@ static vp_audio_t *open_audio(const char *path, atomic_int *paused, atomic_uint 
         if (!repeat && retain_output && idle_output) {
             audio->pcm = idle_output;
             idle_output = NULL;
-        } else
-            audio->pcm = open_output();
+            audio->focus_fd = idle_focus;
+            idle_focus = -1;
+        } else {
+            audio->focus_fd = epass_audio_acquire();
+            if (audio->focus_fd >= 0)
+                audio->pcm = open_output();
+        }
     }
     if (!audio->pcm) {
         log_warn("video audio unavailable (AAC rate %u Hz or no PCM output)", rate);
@@ -263,6 +273,7 @@ static vp_audio_t *open_audio(const char *path, atomic_int *paused, atomic_uint 
 fail:
     if (audio->pcm)
         pcm_close(audio->pcm);
+    epass_audio_release(&audio->focus_fd);
     aac_m4a_close(&audio->decoder);
     if (audio->file)
         fclose(audio->file);
@@ -286,10 +297,14 @@ void vp_audio_close(vp_audio_t *audio)
         return;
     atomic_store(&audio->stop, true);
     pthread_join(audio->worker, NULL);
-    if (retain_output && !audio->repeat && audio->reusable && !idle_output)
+    if (retain_output && !audio->repeat && audio->reusable && !idle_output) {
         idle_output = audio->pcm;
-    else
+        idle_focus = audio->focus_fd;
+        audio->focus_fd = -1;
+    } else {
         pcm_close(audio->pcm);
+        epass_audio_release(&audio->focus_fd);
+    }
     aac_m4a_close(&audio->decoder);
     fclose(audio->file);
     free(audio);
