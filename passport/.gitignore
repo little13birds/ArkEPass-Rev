@@ -1,0 +1,19 @@
+# Generated artifacts & local runtime caches (never commit)
+/out/
+/fixtures/
+/manifest.local.json
+/tools/passport_sim/runtime/
+/tools/passport_sim/imgui.ini
+/tools/image_viewer_sim/.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Independent nested git repositories (tracked via commit SHAs in manifest.json)
+/apps/
+/launcher/
+/fork/

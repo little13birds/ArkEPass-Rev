@@ -1,0 +1,74 @@
+/dts-v1/;
+/plugin/;
+
+&{/chosen} {
+	passport,board-revision = PASSPORT_REV;
+};
+
+&vbat_sense {
+	io-channels = <&rtp PASSPORT_ADC_CHANNEL>;
+};
+
+&rtp_pins_0 {
+	pins = PASSPORT_ADC_PIN;
+};
+
+#if PASSPORT_PARK_PA0
+&pio {
+	passport_pa0_hiz: passport-pa0-hiz {
+		pins = "PA0";
+		function = "gpio_in";
+		bias-disable;
+	};
+};
+
+&rtp {
+	pinctrl-0 = <&rtp_pins_0 &passport_pa0_hiz>;
+};
+#endif
+
+&spi1 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* Override the existing CS0 device instead of adding a second device. */
+	spidev@0 {
+		compatible = "st,lsm6ds3tr-c";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+	};
+};
+
+&i2s0 {
+	passport,playback-24bit;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2s_pins_pe>;
+	status = "okay";
+};
+
+&{/} {
+	passport_codec: passport-codec {
+		compatible = "ti,tac5242";
+		#sound-dai-cells = <0>;
+	};
+
+	passport-sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "Passport-TAC5242";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&passport_cpu>;
+		simple-audio-card,frame-master = <&passport_cpu>;
+		simple-audio-card,mclk-fs = <256>;
+
+		passport_cpu: simple-audio-card,cpu {
+			sound-dai = <&i2s0>;
+			dai-tdm-slot-num = <2>;
+			dai-tdm-slot-width = <32>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&passport_codec>;
+		};
+	};
+};

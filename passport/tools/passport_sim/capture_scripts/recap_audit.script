@@ -1,0 +1,385 @@
+# Retake dirty shots + capture missing high-value screenshots for quick_start-v2 audit
+wait_boot 40000
+wait_vdec 12 20000
+wait_nonblack 10 15000
+wait_ms 800
+
+# 1. Launcher: cursor_settings (via Mainmenu -> 设置 -> 光标设置)
+key_wait 4 90 4000 500
+wait_ms 400
+key 2 80 220
+key 2 80 220
+key 2 80 220
+key 2 80 220
+key_wait 3 90 4000 500
+wait_ms 400
+# In screen_settings: 清除缓存(0) lowbat(1) no_intro(2) no_overlay(3) sw_mode(4) sw_int(5) theme(6) 光标设置(7) 管理壁纸(8)
+key 2 80 200
+key 2 80 200
+key 2 80 200
+key 2 80 200
+key 2 80 200
+key 2 80 200
+key 2 80 200
+key_wait 3 90 4000 500
+wait_ms 600
+imu 10 -8 0
+wait_ms 500
+shot <shots_dir>/cursor_settings.ppm
+imu_reset
+# Back from cursor_settings via KEY_4 -> should now return to SCREEN_SETTINGS (verifying our fix!)
+key_wait 4 90 4000 500
+wait_ms 400
+shot <shots_dir>/verify_back_to_settings.ppm
+
+# Wait for serial console before supervisor stop
+wait_serial usb_aio 20000
+wait_ms 600
+
+# Launch wallpaper_3d WITH a real desktop session file (/tmp/passport-wallpaper-v1)
+serial /etc/init.d/S01app stop; sleep 1; killall -9 app_360 2>/dev/null || true; sleep 1; echo APP""STOPPED
+wait_serial APPSTOPPED 12000
+
+# Synthesize /tmp/passport-wallpaper-v1 (current = grid_portrait UUID so 当前 badge & desktop session active!)
+serial python3 -c "import struct; u=b'5ce1eefe-c6f6-5de8-9b92-fbf1422d2e43'.ljust(37,b'\0'); open('/tmp/passport-wallpaper-v1','wb').write(u + b'\0'*37 + b'\0'*(256*37))" 2>/dev/null || dd if=/dev/zero of=/tmp/passport-wallpaper-v1 bs=9546 count=1 2>/dev/null; printf '5ce1eefe-c6f6-5de8-9b92-fbf1422d2e43' | dd of=/tmp/passport-wallpaper-v1 conv=notrunc bs=1 2>/dev/null; echo WPSESS""OK
+wait_serial WPSESSOK 8000
+
+# 2. wallpaper_3d (desktop-linked list + 5-item menu + upright HUD preview + confirm modal)
+imu_reset
+serial /app/wallpaper_3d-v7/wallpaper_3d-v7 >/tmp/cap_wp2.log 2>&1 &
+wait_ms 3200
+wait_stable 500 5000
+shot <shots_dir>/wallpaper_3d.ppm
+# Item 0 should be current = 3D 壁纸 · 竖向 -> hold KEY_3 opens 5-item menu
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 400
+shot <shots_dir>/wallpaper_menu.ppm
+# Select 设为桌面 (row 1) -> 确认弹窗
+key 2 80 200
+key_wait 3 90 3000 400
+wait_ms 400
+shot <shots_dir>/wallpaper_confirm.ppm
+key 4 80 200
+wait_ms 300
+# Enter preview on item 0 (3D 壁纸 · 竖向) -> capture upright with HUD visible (within 4s!)
+key 3 80 200
+wait_ms 1400
+# Skip calibration if modal popped
+key 3 80 200
+wait_ms 1200
+# Toggle HUD visible if key 3 hid it? Let's shoot right after preview opens!
+shot <shots_dir>/wallpaper_preview_a.ppm
+key 3 80 200
+wait_ms 300
+shot <shots_dir>/wallpaper_preview_b.ppm
+serial killall wallpaper_3d-v7 2>/dev/null || true; sleep 1; echo NEXT""WP
+wait_serial NEXTWP 8000
+
+# 3. imu_cube (retake cube + new 6-axis IMU DEBUG page)
+imu_reset
+serial /app/imu_cube/imu_cube-v11 >/tmp/cap_imu2.log 2>&1 &
+wait_ms 2200
+key 3 80 300
+imu 22 -18 8
+wait_ms 1200
+shot <shots_dir>/imu_cube.ppm
+key_down 4 700
+wait_ms 200
+key_up 4 100
+wait_ms 700
+shot <shots_dir>/imu_debug.ppm
+imu_reset
+serial killall imu_cube-v11 2>/dev/null || true; sleep 1; echo NEXT""IMU
+wait_serial NEXTIMU 8000
+
+# 4. recorder (PROCESSING + MORE + marked retake + details)
+serial /app/recorder-v19/recorder-v19 >/tmp/cap_rec2.log 2>&1 &
+wait_ms 2800
+wait_stable 500 4000
+# Enter MONITOR -> focus 设置 (KEY_2) -> SETTINGS
+key 3 80 200
+wait_ms 500
+key 2 80 200
+key 3 80 200
+wait_ms 400
+# row 3 = 音频处理
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/recorder_processing.ppm
+key 4 80 200
+wait_ms 300
+# row 6 = 更多设置
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/recorder_more.ppm
+key 4 80 200
+wait_ms 300
+key 4 80 200
+wait_ms 400
+# Back in MONITOR -> focus 录制 (KEY_1) -> start LIVE
+key 1 80 200
+key 3 80 200
+wait_ms 1600
+# Hold KEY_3 on 停止并保存 to drop marker 1
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 900
+shot <shots_dir>/recorder_marked.ppm
+key 4 80 200
+wait_ms 600
+# RESULT -> home -> LIBRARY -> hold KEY_3 -> 文件详情
+key 2 80 180
+key 2 80 180
+key 3 80 200
+wait_ms 400
+key 2 80 180
+key 2 80 180
+key 3 80 200
+wait_ms 400
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 350
+key 2 80 180
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/recorder_details.ppm
+serial killall recorder-v19 2>/dev/null || true; sleep 1; echo NEXT""REC
+wait_serial NEXTREC 8000
+
+# 5. video_player (video_bar, video_menu retake, video_volume, video_list, video_list_menu, video_details, video_history)
+serial /app/video_player-v13/video_player-v13 /sd/video/furina-piano-demo.mp4 >/tmp/cap_vid2.log 2>&1 &
+wait_ms 5000
+wait_nonblack 12 10000
+wait_ms 2200
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/video_bar.ppm
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 400
+shot <shots_dir>/video_menu.ppm
+key 4 80 200
+wait_ms 300
+key_down 4 600
+wait_ms 200
+key_up 4 100
+wait_ms 400
+shot <shots_dir>/video_volume.ppm
+serial killall video_player-v13 2>/dev/null || true; sleep 1; echo NEXT""VIDA
+wait_serial NEXTVIDA 8000
+
+serial /app/video_player-v13/video_player-v13 >/tmp/cap_vid3.log 2>&1 &
+wait_ms 2800
+wait_stable 400 4000
+key 3 80 200
+wait_ms 450
+shot <shots_dir>/video_list.ppm
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 400
+shot <shots_dir>/video_list_menu.ppm
+key 2 80 180
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/video_details.ppm
+key 4 80 200
+wait_ms 250
+key 4 80 200
+wait_ms 300
+key 2 80 180
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/video_history.ppm
+serial killall video_player-v13 2>/dev/null || true; sleep 1; echo NEXT""VIDB
+wait_serial NEXTVIDB 8000
+
+# 6. sonix_music (settings, sysinfo, context menu, quick menu 1050ms)
+serial /app/sonix_music-v23/sonix_music-v23 >/tmp/cap_snx2.log 2>&1 &
+wait_ms 4500
+wait_stable 500 5000
+# Tile 7 = 设置 (KEY_1 wraps from 0 -> 7)
+key 1 80 220
+key 3 80 220
+wait_ms 500
+shot <shots_dir>/sonix_settings.ppm
+# Item 10 = 系统信息 (KEY_1 wraps 0 -> 11 -> 10)
+key 1 80 200
+key 1 80 200
+key 3 80 220
+wait_ms 800
+shot <shots_dir>/sonix_sysinfo.ppm
+key 4 80 200
+wait_ms 300
+key 4 80 200
+wait_ms 300
+# Enter 全部歌曲 (tile 0 -> KEY_3) -> hold KEY_3 -> MENU_CONTEXT
+key 3 80 220
+wait_ms 500
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 600
+shot <shots_dir>/sonix_context.ppm
+key 4 80 200
+wait_ms 350
+# Global Stage-2 KEY_4 >= 1050ms -> MENU_QUICK
+key_down 4 1300
+wait_ms 200
+key_up 4 100
+wait_ms 450
+shot <shots_dir>/sonix_quick.ppm
+serial killall sonix_music-v23 2>/dev/null || true; sleep 1; echo NEXT""SNX
+wait_serial NEXTSNX 8000
+
+# 7. ebook_reader (text page, POPUP_QUICK 400ms, NAV_PROGRESS_EDIT, details, library)
+serial /app/ebook_reader-v2/ebook_reader-v2 /sd/ebook/sample_book.epub >/tmp/cap_eb2.log 2>&1 &
+wait_ms 7500
+wait_stable 600 10000
+key 2 80 300
+wait_ms 1000
+key 2 80 300
+wait_ms 1000
+key 2 80 300
+wait_ms 1200
+shot <shots_dir>/ebook_reader_text.ppm
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 450
+shot <shots_dir>/ebook_quick.ppm
+key 4 80 200
+wait_ms 300
+key 3 80 200
+wait_ms 400
+# Focus 0 = 进度 -> enter edit -> tap KEY_2 x3
+key 3 80 200
+wait_ms 300
+key 2 80 200
+wait_ms 600
+key 2 80 200
+wait_ms 600
+shot <shots_dir>/ebook_progress.ppm
+key 3 80 200
+wait_ms 300
+# Focus 5 = 详情 (KEY_1 wraps 0 -> 5)
+key 1 80 200
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/ebook_details.ppm
+serial killall ebook_reader-v2 2>/dev/null || true; sleep 1; echo NEXT""EBK
+wait_serial NEXTEBK 8000
+
+serial /app/ebook_reader-v2/ebook_reader-v2 >/tmp/cap_eb3.log 2>&1 &
+wait_ms 3000
+wait_stable 400 4000
+key 3 80 200
+wait_ms 500
+shot <shots_dir>/ebook_library.ppm
+serial killall ebook_reader-v2 2>/dev/null || true; sleep 1; echo NEXT""EBL
+wait_serial NEXTEBL 8000
+
+# 8. image_viewer (retake single-line status bar image_cursor + image_details + image_browser_menu)
+imu_reset
+serial /app/image_viewer-v2/image_viewer-v2 /sd/pictures/20260405_015904.jpg >/tmp/cap_iv3.log 2>&1 &
+wait_ms 4500
+wait_stable 500 5000
+key 3 80 200
+wait_ms 600
+key_down 1 200
+imu 14 14 0
+wait_ms 900
+shot <shots_dir>/image_cursor.ppm
+key_up 1 100
+imu_reset
+key 4 80 200
+wait_ms 300
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 350
+# View menu: 0 光标, 1 适应, 2 1:1, 3 旋转, 4 状态栏, 5 图片详情
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 3 80 200
+wait_ms 400
+shot <shots_dir>/image_details.ppm
+serial killall image_viewer-v2 2>/dev/null || true; sleep 1; echo NEXT""IV1
+wait_serial NEXTIV1 8000
+
+serial /app/image_viewer-v2/image_viewer-v2 >/tmp/cap_iv4.log 2>&1 &
+wait_ms 2800
+wait_stable 400 4000
+key_down 3 600
+wait_ms 200
+key_up 3 100
+wait_ms 400
+shot <shots_dir>/image_browser_menu.ppm
+serial killall image_viewer-v2 2>/dev/null || true; sleep 1; echo NEXT""IV2
+wait_serial NEXTIV2 8000
+
+# 9. emulator (vol edit + tilt dpad gameplay + GBA 10-key layout)
+imu_reset
+serial /app/emulator/emulator-v3 >/tmp/cap_emu2.log 2>&1 &
+wait_ms 2500
+key 3 80 200
+wait_ms 400
+key 3 80 200
+wait_ms 1800
+key 4 80 200
+wait_ms 350
+# SETTINGS = idx 4
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 3 80 200
+wait_ms 300
+key 3 80 200
+wait_ms 300
+shot <shots_dir>/emulator_vol_edit.ppm
+key 3 80 200
+wait_ms 250
+# TILT D-PAD = row 1
+key 2 80 180
+key 3 80 200
+wait_ms 300
+key 4 80 200
+wait_ms 300
+key 3 80 200
+wait_ms 700
+imu 14 -12 0
+wait_ms 800
+shot <shots_dir>/emulator_tilt.ppm
+imu_reset
+serial killall emulator-v3 2>/dev/null || true; sleep 1; echo NEXT""EMU1
+wait_serial NEXTEMU1 8000
+
+serial /app/emulator/emulator-v3 >/tmp/cap_emu3.log 2>&1 &
+wait_ms 2500
+# GBA = idx 2
+key 2 80 200
+key 2 80 200
+key 3 80 200
+wait_ms 400
+key 3 80 200
+wait_ms 2400
+shot <shots_dir>/emulator_gba.ppm
+serial killall emulator-v3 2>/dev/null || true; sleep 1; echo ALL""RECAPDONE
+wait_serial ALLRECAPDONE 8000
+
+poweroff

@@ -1,0 +1,49 @@
+{
+  "project": "ArkEPass-Rev",
+  "version": "v0.6",
+  "default_resolution": "360p",
+  "build_host": {
+    "ssh": "build-host",
+    "remote_root": "/srv/passport_prj",
+    "sdk_buildroot": "sdk/a3.0-rc2-lf",
+    "sdk_cmake": "sdk/cmake/bin/cmake",
+    "kernel_version": "5.4.99",
+    "sd_profiles": {
+      "rev1": "sdk/sd-profile-rev1",
+      "rev2": "sdk/sd-profile-rev2"
+    }
+  },
+  "repos": {
+    "apps": {
+      "path": "apps",
+      "url": "https://github.com/little13birds/epass-applications.git",
+      "upstream_url": "https://github.com/rhodesepass/epass-applications.git",
+      "branch": "arkepass-rev",
+      "commit": "dc44a0f"
+    },
+    "launcher": {
+      "path": "launcher",
+      "url": "https://github.com/little13birds/drm_app_neo.git",
+      "upstream_url": "https://github.com/rhodesepass/drm_app_neo.git",
+      "branch": "arkepass-rev",
+      "base_commit": "da86dacbb492e3df4c5e10d601cf140d8cf622a9",
+      "commit": "2af118c"
+    }
+  },
+  "apps": [
+    "imu_cube",
+    "wallpaper_3d",
+    "sonix_music",
+    "video_player",
+    "recorder",
+    "ebook_reader",
+    "image_viewer",
+    "emulator",
+    "quick_start"
+  ],
+  "board_revisions": "hardware/board-revisions.json",
+  "flash_policy": {
+    "erase_data_required": true,
+    "log_dir": "out/logs/flash"
+  }
+}

@@ -1,0 +1,168 @@
+# Round 2 targeted clean captures (100% real navigation + real desktop wallpaper session)
+wait_boot 40000
+wait_vdec 12 20000
+wait_nonblack 10 15000
+wait_ms 800
+
+# 1. Launch wallpaper_3d FROM app_360 Settings > 管理壁纸 so real /tmp/passport-wallpaper-v1 session exists!
+key_wait 4 90 4000 500
+wait_ms 400
+key 2 80 220
+key 2 80 220
+key 2 80 220
+key 2 80 220
+key_wait 3 90 4000 500
+wait_ms 400
+# Focus 管理壁纸 (idx 8: 清除缓存0, lowbat1, no_intro2, no_overlay3, sw_mode4, sw_int5, theme6, 光标设置7, 管理壁纸8)
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key 2 80 180
+key_wait 3 90 4000 500
+wait_ms 3200
+wait_stable 500 5000
+shot <shots_dir>/wallpaper_3d.ppm
+# Move down to 3D 壁纸 · 竖向 (skip 25阿米娅 and 3D横向 -> 2x KEY_2)
+key 2 80 200
+key 2 80 200
+wait_ms 300
+# Hold KEY_3 -> 5-item menu for 3D wallpaper
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 450
+shot <shots_dir>/wallpaper_menu.ppm
+# Move to 设为桌面 (row 1) -> 确认框
+key 2 80 200
+key_wait 3 90 3000 400
+wait_ms 400
+shot <shots_dir>/wallpaper_confirm.ppm
+# Cancel confirm -> enter preview on 3D 壁纸 · 竖向 -> shoot upright WITH HUD visible
+key 4 80 200
+wait_ms 300
+key 3 80 200
+wait_ms 1400
+key 3 80 200
+wait_ms 1400
+shot <shots_dir>/wallpaper_preview_hud.ppm
+key 3 80 200
+wait_ms 350
+shot <shots_dir>/wallpaper_preview.ppm
+
+# Wait for serial console before stopping supervisor
+wait_serial usb_aio 20000
+wait_ms 600
+serial /etc/init.d/S01app stop; sleep 1; killall -9 app_360 wallpaper_3d-v7 2>/dev/null || true; sleep 1; echo APP""STOP2
+wait_serial APPSTOP2 12000
+
+# 2. imu_cube (remove saved tool pref so it always starts at tool=0 IMU CUBE)
+imu_reset
+serial rm -f /sd/.passport-imu; /app/imu_cube/imu_cube-v11 >/tmp/cap_imu3.log 2>&1 &
+wait_ms 2200
+imu 22 -18 8
+wait_ms 1200
+shot <shots_dir>/imu_cube.ppm
+imu_reset
+serial killall imu_cube-v11 2>/dev/null || true; sleep 1; echo NEXT""R2A
+wait_serial NEXTR2A 8000
+
+# 3. recorder_marked (direct record from HOME -> marker 1) + recorder_details
+serial rm -f /sd/recordings/.settings; /app/recorder-v19/recorder-v19 >/tmp/cap_rec3.log 2>&1 &
+wait_ms 2600
+wait_stable 400 4000
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 1800
+# Focus is on 停止并保存 (btn 1) -> hold KEY_3 drops marker 1
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 800
+shot <shots_dir>/recorder_marked.ppm
+key 4 80 200
+wait_ms 600
+serial killall recorder-v19 2>/dev/null || true; sleep 1; echo NEXT""R2B
+wait_serial NEXTR2B 8000
+
+serial /app/recorder-v19/recorder-v19 >/tmp/cap_rec4.log 2>&1 &
+wait_ms 2600
+wait_stable 400 4000
+# HOME -> tile 2 录音列表 (2x KEY_2) -> KEY_3 -> hold KEY_3 -> row 1 文件详情 -> KEY_3
+key 2 80 200
+key 2 80 200
+key 3 80 200
+wait_ms 500
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 400
+key 2 80 200
+key 3 80 200
+wait_ms 450
+shot <shots_dir>/recorder_details.ppm
+serial killall recorder-v19 2>/dev/null || true; sleep 1; echo NEXT""R2C
+wait_serial NEXTR2C 8000
+
+# 4. sonix_context (straight from HOME tile 0 全部歌曲 -> hold KEY_3)
+serial /app/sonix_music-v23/sonix_music-v23 >/tmp/cap_snx3.log 2>&1 &
+wait_ms 4500
+wait_stable 500 5000
+key 3 80 220
+wait_ms 700
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 700
+shot <shots_dir>/sonix_context.ppm
+serial killall sonix_music-v23 2>/dev/null || true; sleep 1; echo NEXT""R2D
+wait_serial NEXTR2D 8000
+
+# 5. ebook_reader (dismiss resume modal cleanly -> text page -> quick menu -> progress edit -> details)
+serial /app/ebook_reader-v2/ebook_reader-v2 /sd/ebook/sample_book.epub >/tmp/cap_eb4.log 2>&1 &
+wait_ms 7500
+wait_stable 600 10000
+# Dismiss PROMPT_RESUME if shown (safe: KEY_3 on reader just opens bars if not shown, wait no: check! rm state so fresh book opens!)
+serial killall ebook_reader-v2 2>/dev/null || true; sleep 1; rm -rf /sd/ebook/.ebook_state /sd/ebook/.ebook-recent; /app/ebook_reader-v2/ebook_reader-v2 /sd/ebook/sample_book.epub >/tmp/cap_eb5.log 2>&1 &
+wait_ms 7500
+wait_stable 600 10000
+key 2 80 300
+wait_ms 1200
+key 2 80 300
+wait_ms 1200
+key 2 80 300
+wait_ms 1500
+shot <shots_dir>/ebook_reader_text.ppm
+# Hold KEY_3 650ms (400ms POPUP_QUICK!)
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 450
+shot <shots_dir>/ebook_quick.ppm
+key 4 80 200
+wait_ms 350
+# Short KEY_3 -> dual bars -> short KEY_3 -> NAV_PROGRESS_EDIT
+key 3 80 200
+wait_ms 450
+key 3 80 200
+wait_ms 400
+key 2 80 200
+wait_ms 700
+key 2 80 200
+wait_ms 700
+shot <shots_dir>/ebook_progress.ppm
+key 3 80 200
+wait_ms 400
+# Focus 5 = 详情 (KEY_1 wraps 0 -> 5)
+key 1 80 200
+key 3 80 200
+wait_ms 450
+shot <shots_dir>/ebook_details.ppm
+serial killall ebook_reader-v2 2>/dev/null || true; sleep 1; echo R2""DONE
+wait_serial R2DONE 8000
+
+poweroff

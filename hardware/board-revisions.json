@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "official_firmware": {
+    "release": "a3.0-rc2",
+    "buildroot_commit": "2253465f885e7a51669b477db40261ddfeae2b1c",
+    "device_rev": "0.6",
+    "screen": "hsd"
+  },
+  "common": {
+    "soc": "F1C200S",
+    "i2s": {
+      "controller": "i2s0",
+      "pinctrl": "i2s_pins_pe",
+      "bclk": "PE3",
+      "lrclk_output": "PA1",
+      "soc_data_out": "PE6",
+      "soc_data_in": "PE5",
+      "codec": "TAC5242",
+      "slot_width_bits": 32,
+      "slots": 2
+    },
+    "imu": {
+      "model": "LSM6DS3TR-C",
+      "controller": "spi1",
+      "chip_select": 0,
+      "initial_max_speed_hz": 1000000,
+      "cs": "PE7",
+      "mosi": "PE8",
+      "sck": "PE9",
+      "miso": "PE10",
+      "interrupt_wired_to_soc": false
+    }
+  },
+  "revisions": {
+    "rev1": {
+      "pcb_archive": "hardware/rev1/ProPrj_passport_prj_remake_2026-11-30.epro2",
+      "configuration_applies_after": "r1_removed_lrclk_bridged_battery_rerouted",
+      "battery_adc": {
+        "pin": "PA2",
+        "channel": 2
+      },
+      "keep_high_impedance": [
+        "PA0"
+      ]
+    },
+    "rev2": {
+      "pcb_archive": "hardware/rev2/ProPrj_passport_prj_remake_2026-12-10.epro2",
+      "configuration_applies_after": "normal_assembly",
+      "battery_adc": {
+        "pin": "PA0",
+        "channel": 0
+      },
+      "keep_high_impedance": []
+    }
+  }
+}

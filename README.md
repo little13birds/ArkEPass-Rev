@@ -1,191 +1,34 @@
-# 明日方舟 电子通行证 Buildroot SDK
+# ArkEPass-Rev（ArkEPass v0.6 改版）
 
-基于aodzip老师的buildroot-tiny200 发行版，更改rootfs文件系统为UBIFS，在Uboot层做了dtoverlay，并进行硬件解码相关的修补。
+改版作者 littlebird · Original [Rhodes E-Pass](https://github.com/rhodesepass) · 基线 `a3.0-rc2`
 
-本buildroot是“四合一”buildroot，可以生成Kernel、U-boot、rootfs、epass_drm_app。
+本项目基于官方 ArkEPass v0.6（F1C200S、360×640 屏）扩展了 **LSM6DS3TR-C 六轴 IMU**、**TAC5242 音频 Codec**、板载驻极体麦克风与 3.5 mm 耳机输出，并配套重写/打磨了全部内置应用、桌面启动器与 Windows QEMU 3D 模拟器。
 
-默认用户名：root 默认密码：toor
+## 三仓标准结构
 
-电子通行证文件相关位于：buildroot-epass/board/rhodesisland/epass目录下
+所有仓库均**完整保留作者原版无修改分支**，改版代码统一位于 **`arkepass-rev`** 分支：
 
-## 如何构建系统
-以下指令仅在ubuntu 24.04测试可用，如果您使用了其他发行版可能有所不同，请自行解决。
+| 仓库 | 原版无修改分支 / 标签 | 改版分支 | 内容 |
+| --- | --- | --- | --- |
+| **[little13birds/ArkEPass-Rev](https://github.com/little13birds/ArkEPass-Rev)**（本仓） | `master` / `tag: a3.0-rc2` | `arkepass-rev` | `passport/`（统一构建 CLI、固件驱动与 overlay、QEMU 模拟器源码、壁纸脚本、文档）+ `hardware/`（`rev1` / `rev2` PCB、BOM、iBOM、板型定义） |
+| **[little13birds/epass-applications](https://github.com/little13birds/epass-applications)** | `master` | `arkepass-rev` | 全部内置应用源码（`sonix_music-v23`、`video_player-v13`、`recorder-v19`、`ebook_reader-v2`、`image_viewer-v2`、`emulator-v3`、`imu_cube-v11`、`wallpaper_3d-v7`、`quick_start-v2`） |
+| **[little13birds/drm_app_neo](https://github.com/little13birds/drm_app_neo)** | `main`（改版基线 `da86dac`） | `arkepass-rev` | 桌面启动器 `app_360` / `app_720`（独立 Git 分支，彻底取代旧版 `17` 个 `prts-*.patch`） |
 
-### 安装工具包
-``` shell
-sudo apt install wget unzip build-essential git bc swig libncurses-dev libpython3-dev libssl-dev mtd-utils
-sudo apt install python3-distutils fakeroot
+> 历史快照分支 `passport-rc2`（`becd139`）原样保留供回溯，不再更新。
+
+## 快速说明
+
+- 主控说明与目录索引：[passport/PROJECT.md](passport/PROJECT.md) · [passport/DOCS.md](passport/DOCS.md)
+- 固件构建与烧录规范（统一 `--erase-data`）：[passport/firmware/README.md](passport/firmware/README.md)
+- 硬件板型配置（`rev1` 飞线 PA2 vs `rev2` 正常装配 PA0）：[hardware/board-revisions.json](hardware/board-revisions.json) · [hardware/README.md](hardware/README.md)
+- 来源、上游致谢与许可证：[UPSTREAM.md](UPSTREAM.md) · [passport/firmware/rootfs-overlay/NOTICE.md](passport/firmware/rootfs-overlay/NOTICE.md)
+
+## 本地工作区拉取方式
+
+```bash
+git clone -b arkepass-rev https://github.com/little13birds/ArkEPass-Rev.git
+git clone -b arkepass-rev https://github.com/little13birds/epass-applications.git ArkEPass-Rev/passport/apps
+git clone -b arkepass-rev https://github.com/little13birds/drm_app_neo.git ArkEPass-Rev/passport/launcher
 ```
 
-### 克隆本仓库
-```shell
-git clone https://github.com/inapp123/buildroot-epass
-```
-
-### 应用 defconfig
-
-**请注意：应用defconfig会覆盖你之前的所有的配置！！**
-
-**一般来说只需要应用一次**
-
-```shell
-cd buildroot-epass
-make rhodesisland_epass_defconfig
-```
-
-### 构建
-
-Buildroot在构建时会下载所有源码。对于国内等网络环境特殊的情况，可使用相关手段连接网络，或下载编译源码包：
-
-```
-通过网盘分享的文件：epass-dl.tar.gz
-链接: https://pan.baidu.com/s/1eCxZEsx1CHZdeZn9TVkyzg?pwd=34qg 提取码: 34qg 
---来自百度网盘超级会员v4的分享
-```
-
-放到buildroot目录下然后解压：
-
-```shell
-tar xzvf epass-dl.tar.gz
-```
-
-开始构建
-
-```shell
-make
-```
-构建的结果在output/images中。其中：
-
-* U-boot: u-boot-sunxi-with-nand-spl.bin
-* Boot分区（包括kernel和设备树）: boot_ubi.img
-* Rootfs（包括epass_drm_app等）: rootfs_ubi.img
-
-### 重新构建内核及设备树
-```shell
-./rebuild-kernel.sh
-```
-
-### 重新构建U-boot
-```shell
-./rebuild-uboot.sh
-```
-
-### 直接烧录系统
-
-需要先安装[XFEL](https://github.com/xboot/xfel)和dfu-util
-
-首先准备bootenv.txt，内容为：
-
-```
-device_rev=0.3
-screen=hsd
-(这里加一个换行，然后加一个\\0x00)
-```
-
-> 注意：这里的device_rev和screen需要根据你的设备实际情况填写。
-> device_rev: 0.2/0.3/0.5/0.6
-> screen: boe/hsd/laowu
-
-然后执行：
-```shell
-xfel spinand erase 0 0x8000000
-xfel spinand write 0 u-boot-sunxi-with-nand-spl.bin
-xfel spinand write 0xfa000 bootenv.txt
-xfel reset
-
-dfu-util -R -a boot -D boot_ubi.img
-dfu-util -R -a rootfs -D rootfs_ubi.img
-```
-
-## 更新说明
-
-当更新了epass_drm_app后，需要bump这里的buildroot package：
-
-在package/epass_drm_app/epass_drm_app.mk中，将EPASS_DRM_APP_VERSION改为新的版本号。
-
-## 使用docker 启动构建环境
-
-> dockerfile会把APT源替换为国内源，以提高下载速度。
-> 如果你需要使用国外源，请手动注释Dockerfile中的APT源替换的命令。
-
-```shell
-docker build \
-  --build-arg UID=$(id -u) \
-  --build-arg GID=$(id -g) \
-  --build-arg USERNAME=$(whoami) \
-  -t epass-buildroot .
-```
-
-然后进入容器：
-```
-docker run -it --rm \
-    --user $(id -u):$(id -g) \
-    -v $(pwd):/buildroot \
-    epass-buildroot
-```
-
-然后就可以在容器中进行构建了。
-``` shell
-make rhodesisland_epass_defconfig
-make -j$(nproc)
-```
-
-# Buildroot Package for Allwinner SIPs
-Opensource development package for Allwinner F1C100s & F1C200s
-
-## Driver support
-Check this file to view current driver support progress for F1C100s/F1C200s: [PROGRESS-SUNIV.md](PROGRESS-SUNIV.md)
-
-Check this file to view current driver support progress for V3/V3s/S3/S3L: [PROGRESS-V3.md](PROGRESS-V3.md)
-
-## Install
-
-### Install necessary packages
-``` shell
-sudo apt install wget unzip build-essential git bc swig libncurses-dev libpython3-dev libssl-dev
-sudo apt install python3-distutils
-```
-
-### Download BSP
-**Notice: Root permission is not necessery for download or extract.**
-```shell
-git clone https://github.com/aodzip/buildroot-tiny200
-```
-
-## Make the first build
-**Notice: Root permission is not necessery for build firmware.**
-
-### Apply defconfig
-**Caution: Apply defconfig will reset all buildroot configurations to default values.**
-
-**Generally, you only need to apply it once.**
-```shell
-cd buildroot-tiny200
-make widora_mangopi_r3_defconfig
-```
-
-### Regular build
-```shell
-make
-```
-
-## Speed up build progress
-
-### Download speed
-Buildroot will download sourcecode when compiling the firmware. You can grab a **TRUSTWORTHY** archive of 'dl' folder for speed up.
-
-### Compile speed
-If you have a multicore CPU, you can try
-```
-make -j ${YOUR_CPU_COUNT}
-```
-or buy a powerful PC for yourself.
-
-## Flashing firmware to target
-You can flash a board by Linux (Recommended) or Windows system.
-### [Here is the manual.](flashutils/README.md)
-
-## Helper Scripts
-- rebuild-uboot.sh: Recompile U-Boot when you direct edit U-Boot sourcecode.
-- rebuild-kernel.sh: Recompile Kernel when you direct edit Kernel sourcecode.
-- emulate-chroot.sh: Emulate target rootfs by chroot.
+配置本地 `manifest.local.json`（已 `.gitignore`）指向你的 Linux Buildroot SDK 构建机后，即可通过 `python scripts/passport.py build --rev rev1 --pull` 执行统一构建（`staging/` 同源生成硬件 NAND 镜像与 QEMU rootfs）。

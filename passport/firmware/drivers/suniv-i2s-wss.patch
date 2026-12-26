@@ -1,0 +1,80 @@
+--- a/sun4i-i2s.c
++++ b/sun4i-i2s.c
+@@ -169,6 +169,7 @@
+ 	unsigned int	mclk_freq;
+ 	unsigned int	slots;
+ 	unsigned int	slot_width;
++	bool playback_24bit;
+ 
+ 	struct snd_dmaengine_dai_dma_data	capture_dma_data;
+ 	struct snd_dmaengine_dai_dma_data	playback_dma_data;
+@@ -376,6 +377,10 @@
+ 	if (width % 4)
+ 		return -EINVAL;
+ 
++	/* WSS[3:2]: 16, 20, 24 and 32 BCLK use codes 0 through 3. */
++	if (width == 32)
++		return 3;
++
+ 	return (width - 16) / 4;
+ }
+ 
+@@ -494,12 +499,22 @@
+ 	case 16:
+ 		width = DMA_SLAVE_BUSWIDTH_2_BYTES;
+ 		break;
++	case 32:
++		if (!i2s->playback_24bit || substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
++		    params_format(params) != SNDRV_PCM_FORMAT_S24_LE)
++			return -EINVAL;
++		/* TXIM=1 takes the low 24 bits of each 32-bit DMA word. */
++		width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++		break;
+ 	default:
+ 		dev_err(dai->dev, "Unsupported physical sample width: %d\n",
+ 			params_physical_width(params));
+ 		return -EINVAL;
+ 	}
+-	i2s->playback_dma_data.addr_width = width;
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		i2s->playback_dma_data.addr_width = width;
++	else
++		i2s->capture_dma_data.addr_width = width;
+ 
+ 	sr = i2s->variant->get_sr(i2s, word_size);
+ 	if (sr < 0)
+@@ -1182,6 +1197,7 @@
+ 
+ static int sun4i_i2s_probe(struct platform_device *pdev)
+ {
++	struct snd_soc_dai_driver *dai = &sun4i_i2s_dai;
+ 	struct sun4i_i2s *i2s;
+ 	struct resource *res;
+ 	void __iomem *regs;
+@@ -1191,6 +1207,17 @@
+ 	if (!i2s)
+ 		return -ENOMEM;
+ 	platform_set_drvdata(pdev, i2s);
++
++	i2s->playback_24bit = of_property_read_bool(pdev->dev.of_node,
++						   "passport,playback-24bit");
++	if (i2s->playback_24bit) {
++		dai = devm_kmemdup(&pdev->dev, dai, sizeof(*dai), GFP_KERNEL);
++		if (!dai)
++			return -ENOMEM;
++		dai->playback.formats |= SNDRV_PCM_FMTBIT_S24_LE;
++		/* TX and RX share the sample-resolution register. */
++		dai->symmetric_samplebits = 1;
++	}
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	regs = devm_ioremap_resource(&pdev->dev, res);
+@@ -1273,7 +1300,7 @@
+ 
+ 	ret = devm_snd_soc_register_component(&pdev->dev,
+ 					      &sun4i_i2s_component,
+-					      &sun4i_i2s_dai, 1);
++					      dai, 1);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "Could not register DAI\n");
+ 		goto err_suspend;

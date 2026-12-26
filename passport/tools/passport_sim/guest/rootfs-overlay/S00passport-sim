@@ -1,0 +1,33 @@
+#!/bin/sh
+echo "=== S00passport-sim ==="
+insmod /lib/modules/sim/passport_sim_drm.ko
+insmod /lib/modules/sim/passport_sim_imu.ko
+[ -f /lib/modules/sim/passport_sim_batt.ko ] && insmod /lib/modules/sim/passport_sim_batt.ko
+for m in mc.ko videodev.ko videobuf2-common.ko videobuf2-memops.ko videobuf2-dma-contig.ko videobuf2-v4l2.ko v4l2-mem2mem.ko passport_sim_vdec.ko; do
+  [ -f "/lib/modules/sim/$m" ] && insmod "/lib/modules/sim/$m"
+done
+[ -f /lib/modules/sim/snd-timer.ko ] && insmod /lib/modules/sim/snd-timer.ko
+[ -f /lib/modules/sim/snd-pcm.ko ]   && insmod /lib/modules/sim/snd-pcm.ko
+insmod /lib/modules/sim/passport_sim_audio.ko
+echo "=== ASOUND CARDS ==="
+cat /proc/asound/cards 2>&1 || true
+ls -la /dev/video* /dev/media* 2>&1 || true
+mkdir -p /dev/virtio-ports
+for p in /sys/class/virtio-ports/vport*; do
+  [ -d "$p" ] || continue
+  name=$(cat "$p/name" 2>/dev/null)
+  dev="/dev/$(basename "$p")"
+  [ -n "$name" ] && [ -e "$dev" ] && ln -sf "$dev" "/dev/virtio-ports/$name"
+done
+/usr/sbin/passport-sim-agent >/tmp/sim-agent.log 2>&1 &
+i=0
+while [ $i -lt 30 ]; do
+  if grep -q "passport-sim-keypad" /sys/class/input/input*/name 2>/dev/null; then
+    break
+  fi
+  usleep 100000 2>/dev/null || sleep 1
+  i=$((i + 1))
+done
+command -v mdev >/dev/null 2>&1 && mdev -s || true
+# /sd is mounted once by S01app via /usr/sbin/sdmount remount
+echo "=== S00passport-sim DONE ==="

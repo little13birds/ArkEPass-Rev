@@ -1,0 +1,59 @@
+{
+  "axis_convention": {
+    "+X": "right",
+    "+Y": "up (top lanyard slot at +Y, USB-C/3.5mm/2x5 header at -Y)",
+    "+Z": "front (LCD screen facing out)",
+    "-Z": "back (matte black silkscreen backplate)",
+    "-X": "left (KEY_1..4, FEL, TF-Card, PWR buttons/slot)",
+    "units": "millimeters",
+    "origin": "bounding box center (0, 0, 0)"
+  },
+  "models": {
+    "passport_pcb": {
+      "obj": "passport_pcb.obj",
+      "mtl": "passport_pcb.mtl",
+      "texture": "passport_back_silk.png",
+      "min": [
+        -25.2399,
+        -49.985,
+        -3.32
+      ],
+      "max": [
+        25.2399,
+        49.985,
+        3.32
+      ],
+      "size_mm": [
+        50.4798,
+        99.97,
+        6.64
+      ],
+      "vertex_count": 12368,
+      "triangle_count": 22968,
+      "obj_bytes": 1978033
+    },
+    "passport_device": {
+      "obj": "passport_device.obj",
+      "mtl": "passport_device.mtl",
+      "texture": "passport_back_silk.png",
+      "min": [
+        -24.99,
+        -49.985,
+        -4.945
+      ],
+      "max": [
+        24.99,
+        49.985,
+        4.945
+      ],
+      "size_mm": [
+        49.98,
+        99.97,
+        9.89
+      ],
+      "vertex_count": 13972,
+      "triangle_count": 26133,
+      "obj_bytes": 2091268
+    }
+  }
+}

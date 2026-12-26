@@ -1,0 +1,103 @@
+# Verify new ARGB8888 rotated video_player (landscape 90°, live console, seek cursor, popup, vol, details, rotate hot-switch) + ebook 2px bar
+wait_boot 40000
+wait_serial usb_aio 20000
+wait_ms 600
+serial /etc/init.d/S01app stop; sleep 1; killall -9 app_360 2>/dev/null || true; sleep 1; echo APP""STOPVP
+wait_serial APPSTOPVP 12000
+
+# 1. Open furina-piano-demo.mp4 (16:9 landscape -> auto-rotated 90°!)
+serial /app/video_player-v13/video_player-v13 /sd/video/furina-piano-demo.mp4 >/tmp/vp_new.log 2>&1 &
+wait_ms 5000
+wait_nonblack 12 10000
+wait_ms 2500
+shot <shots_dir>/vp_imm_land.ppm
+
+# 2. Short KEY_3 -> floating semi-transparent top+bottom bars OVER LIVE VIDEO (does NOT pause!)
+key 3 80 200
+wait_ms 500
+shot <shots_dir>/vp_console_land_a.ppm
+wait_ms 1600
+shot <shots_dir>/vp_console_land_b.ppm
+
+# 3. Focus btn 1 (进度) -> KEY_3 -> KEY_2 x2 (blinking white cursor + MM:SS!)
+key 2 80 200
+key 3 80 200
+wait_ms 350
+key 2 80 200
+wait_ms 500
+key 2 80 200
+wait_ms 500
+shot <shots_dir>/vp_progress_land.ppm
+# Exit progress edit -> back to console
+key 3 80 200
+wait_ms 350
+
+# 4. Focus btn 4 (详情) -> KEY_3 -> rotated video details!
+key 2 80 200
+key 2 80 200
+key 2 80 200
+key 3 80 200
+wait_ms 450
+shot <shots_dir>/vp_details_land.ppm
+key 4 80 200
+wait_ms 350
+
+# 5. Focus btn 3 (旋转) -> hot-switch 90 -> 180 -> 270 -> 0!
+key 1 80 200
+key 3 80 200
+wait_ms 1200
+shot <shots_dir>/vp_rot180.ppm
+key 3 80 200
+wait_ms 1200
+shot <shots_dir>/vp_rot270.ppm
+key 3 80 200
+wait_ms 1200
+shot <shots_dir>/vp_rot0.ppm
+# Back to 90° for quick popup + volume shots!
+key 3 80 200
+wait_ms 1200
+# Close console
+key 4 80 200
+wait_ms 400
+
+# 6. Long KEY_3 -> floating rotated POPUP_QUICK over live video!
+key_down 3 650
+wait_ms 200
+key_up 3 100
+wait_ms 450
+shot <shots_dir>/vp_quick_land.ppm
+key 4 80 200
+wait_ms 350
+
+# 7. Long KEY_4 -> floating rotated VOL overlay over live video!
+key_down 4 650
+wait_ms 200
+key_up 4 100
+wait_ms 450
+shot <shots_dir>/vp_vol_land.ppm
+serial killall video_player-v13 2>/dev/null || true; sleep 1; cat /tmp/vp_new.log; echo NEXT""VPH
+wait_serial NEXTVPH 8000
+
+# 8. Check opaque 0° portrait Home screen on ARGB8888 OVERLAY
+serial /app/video_player-v13/video_player-v13 >/tmp/vp_home.log 2>&1 &
+wait_ms 2600
+wait_stable 400 4000
+shot <shots_dir>/vp_home_ov.ppm
+serial killall video_player-v13 2>/dev/null || true; sleep 1; echo NEXT""EB2
+wait_serial NEXTEB2 8000
+
+# 9. Verify ebook_reader 2px bottom progress bar
+serial rm -rf /sd/ebook/.ebook_state /sd/ebook/.ebook-recent; /app/ebook_reader-v2/ebook_reader-v2 /sd/ebook/sample_book.epub >/tmp/eb_2px.log 2>&1 &
+wait_ms 7500
+wait_stable 600 10000
+key 2 80 300
+wait_ms 1000
+key 2 80 300
+wait_ms 1000
+key 2 80 300
+wait_ms 1500
+shot <shots_dir>/eb_2px.ppm
+serial killall ebook_reader-v2 2>/dev/null || true; sleep 1; echo VP""TESTDONE
+wait_serial VPTESTDONE 8000
+
+poweroff

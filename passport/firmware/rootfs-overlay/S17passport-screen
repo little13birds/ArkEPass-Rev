@@ -1,0 +1,8 @@
+#!/bin/sh
+pid=/var/run/passport-screen.pid
+case "$1" in
+    start) start-stop-daemon -S -b -m -p "$pid" -x /usr/bin/passport-screen ;;
+    stop) start-stop-daemon -K -p "$pid" -x /usr/bin/passport-screen
+          rm -f "$pid"
+          echo 0 >/sys/class/backlight/backlight/bl_power ;;
+esac

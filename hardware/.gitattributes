@@ -1,0 +1,3 @@
+*.epro2 binary
+*.html -text
+*.csv -text
