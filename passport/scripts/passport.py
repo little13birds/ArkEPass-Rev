@@ -124,13 +124,16 @@ echo "synced {name} -> $(git -C "$repo" rev-parse --short HEAD)"
 
 def sync_control_files(remote_root: str) -> None:
     host = MANIFEST["build_host"]["ssh"]
-    ssh_bash(f"mkdir -p {remote_root}/scripts {remote_root}/firmware/drivers {remote_root}/firmware/rootfs-overlay {remote_root}/firmware/scripts")
+    ssh_bash(f"mkdir -p {remote_root}/scripts {remote_root}/firmware/drivers {remote_root}/firmware/fonts {remote_root}/firmware/rootfs-overlay {remote_root}/firmware/scripts")
     run(["scp", "-q", str(ROOT / "manifest.json"), f"{host}:{remote_root}/manifest.json"])
     for f in ("pack_images.py", "gen_guide_shots.py"):
         run(["scp", "-q", str(ROOT / "scripts" / f), f"{host}:{remote_root}/scripts/{f}"])
     run(["scp", "-q", str(ROOT / "firmware" / "ubinize-rootfs.cfg"), f"{host}:{remote_root}/firmware/ubinize-rootfs.cfg"])
-    for sub in ("drivers", "rootfs-overlay", "scripts"):
-        for p in (ROOT / "firmware" / sub).iterdir():
+    for sub in ("drivers", "fonts", "rootfs-overlay", "scripts"):
+        sub_dir = ROOT / "firmware" / sub
+        if not sub_dir.is_dir():
+            continue
+        for p in sub_dir.iterdir():
             if p.is_file():
                 run(["scp", "-q", str(p), f"{host}:{remote_root}/firmware/{sub}/{p.name}"])
 

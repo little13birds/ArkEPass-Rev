@@ -11,8 +11,8 @@
 | 仓库 | 默认分支（改版主线） | 作者原版无修改分支 / 标签 | 说明 |
 | --- | --- | --- | --- |
 | **[little13birds/ArkEPass-Rev](https://github.com/little13birds/ArkEPass-Rev)**（本仓） | `arkepass-rev` | [`master`](https://github.com/little13birds/ArkEPass-Rev/tree/master)（`5d26cf5`） / [`a3.0-rc2`](https://github.com/little13birds/ArkEPass-Rev/tree/a3.0-rc2)（`2253465`） | `passport/`（统一构建 CLI、固件驱动与 overlay、QEMU 模拟器源码、壁纸脚本、文档）+ `hardware/`（`rev1` / `rev2` PCB、BOM、iBOM、板型定义）；另保留旧快照 `passport-rc2`（`becd139`） |
-| **[little13birds/epass-applications](https://github.com/little13birds/epass-applications)** | `arkepass-rev`（`8b03d52`） | [`master`](https://github.com/little13birds/epass-applications/tree/master)（`b81e529`） | 9 个内置应用源码（`sonix_music-v23`、`video_player-v13`、`recorder-v19`、`ebook_reader-v2`、`image_viewer-v2`、`emulator-v3`、`imu_cube-v11`、`wallpaper_3d-v7`、`quick_start-v2`）与公共库 |
-| **[little13birds/drm_app_neo](https://github.com/little13birds/drm_app_neo)** | `arkepass-rev`（`be67d95`，基于 `da86dac`） | [`main`](https://github.com/little13birds/drm_app_neo/tree/main)（`64d3bf9`） | 桌面启动器 `app_360` / `app_720`（独立 Git 分支，彻底取代旧版 `17` 个 `prts-*.patch`） |
+| **[little13birds/epass-applications](https://github.com/little13birds/epass-applications)** | `arkepass-rev`（`37ff325`） | [`master`](https://github.com/little13birds/epass-applications/tree/master)（`b81e529`） | 9 个内置应用源码（`sonix_music-v23`、`video_player-v13`、`recorder-v19`、`ebook_reader-v2`、`image_viewer-v2`、`emulator-v3`、`imu_cube-v11`、`wallpaper_3d-v7`、`quick_start-v2`）与公共库 |
+| **[little13birds/drm_app_neo](https://github.com/little13birds/drm_app_neo)** | `arkepass-rev`（`653330d`，基于 `da86dac`） | [`main`](https://github.com/little13birds/drm_app_neo/tree/main)（`64d3bf9`） | 桌面启动器 `app_360` / `app_720`（独立 Git 分支，彻底取代旧版 `17` 个 `prts-*.patch`） |
 
 ## 硬件版本与烧录提示
 
@@ -48,6 +48,7 @@ python scripts/passport.py flash --rev rev1          # --erase-data 安全烧录
 
 ## 当前状态与待实板核对
 
+- 字体双路径：`/sd/resources/fonts/`（支持 `fonts.ini` 与全字库覆盖）→ `/usr/share/fonts/epass/`（含 `★☆♪♫` 的 `8,364` 码点默认字体，已移除重复 `sonix_music/font.otf`，`rootfs_ubi.img` 降至 `166/224 PEBs`）。
 - `quick_start-v2` 仅追踪 `shots/360/`（`77` 张源图），构建/打包阶段自动派生 `180/` 缩略图。
 - `video_player-v13` 播放中 `90° / 270°` UI/字幕动态旋转需在真板结合 `cedrus-rotate` 进一步核对方向一致性。
 - `quick_start-v2` 的 `video_player:intro` 第 1 页最末行 `短按 KEY_4` 在竖屏下略有裁切，待微调排版。

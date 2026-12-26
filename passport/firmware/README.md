@@ -7,6 +7,7 @@
 ## 目录说明
 
 - `drivers/`：`passport-clock.c`、`passport-screen.c`、`passport-tac5242.c`、`profile.dts`、`st-lsm6ds3trc-motion.patch`、`suniv-i2s-wss.patch`
+- `fonts/`：统一系统默认正文字体 `SourceHanSansSC-Regular.otf`（`8,364` 码点，含 `★☆♪♫` 等符号）与双路径说明 [fonts/README.md](fonts/README.md)
 - `rootfs-overlay/`：`NOTICE.md`、`S17passport-screen`、`S18passport-hw`、`sdmount`
 - `scripts/`：`build-sd.sh`、`patch-audio-session-supervisor.py`、`patch-preinit-music-v6.py`、`test-screen.c`、`test-v7-media.sh`、`test-wallpaper.py`、`verify-sd.py`
 - `ubinize-rootfs.cfg`：NAND 24 MiB UBIFS 卷配置（独立存放，不依赖完整 Buildroot 源码树）

@@ -5,9 +5,10 @@
 ## 当前基线
 
 - 工作区：`passport_prj`（根控仓 `manifest.json` + 统一入口 `scripts/passport.py`）
-- 应用仓 `apps/`：分支 `arkepass-rev`（含 2026-12-26 全部 8 应用修复、`video_player-v13` 透明旋转覆盖层 + 不暂停双栏、`ebook_reader-v2` 与 `video_player-v13` 沉浸态 `2 px` 进度条、`quick_start-v2` 11 专题重写及 77 张单一源 `360/` 截图）
-- 启动器仓 `launcher/`：分支 `arkepass-rev`（基于 `upstream-da86dacb`，已取代旧版 `17` 个 `prts-*.patch`）
-- 上一版已实机烧录（旧工作区）：`a3.0-rc2-rev1-nand-apps-20261226-152455`（`rev1`，`--window --erase-data`，`15:30:24 SUCCESS`）
+- 应用仓 `apps/`：分支 `arkepass-rev`（含 `common/epass_font/epass_font.h` 双路径字体解析器、移除重复 `sonix_music/font.otf` `3.49 MB`、2026-12-26 全部 8 应用修复、`video_player-v13` 透明旋转覆盖层 + 不暂停双栏、`2 px` 进度条、`quick_start-v2` 11 专题重写及 77 张单源 `360/` 截图）
+- 启动器仓 `launcher/`：分支 `arkepass-rev`（基于 `da86dac`，已取代旧版 `17` 个 `prts-*.patch`，`font_registry.c` 复用 `epass_font.h` 双路径解析）
+- 最新已验证本地镜像：`a3.0-rc2-rev1-nand-v0.6-20261226-165335`（`rootfs_ubi.img` **`21,757,952 B` / `166/224 PEBs`**，较上版净省 **`3.62 MiB`**；QEMU 实测默认 `/usr/share/fonts/epass/` 与 `/sd/resources/fonts/fonts.ini` 动态切换均通过）
+- 上一版已实机烧录：`a3.0-rc2-rev1-nand-apps-20261226-152455`（`rev1`，`--window --erase-data`，`15:30:24 SUCCESS`）
 
 ## 当前实板验收项
 

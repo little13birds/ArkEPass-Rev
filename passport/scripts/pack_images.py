@@ -288,6 +288,15 @@ VERSION_ID=2020.02.7
 PRETTY_NAME="ArkEPassOS $ver_tag (ArkEPass-Rev $launcher_sha)"
 OSREL
 install -m 0644 "$work/crengine_license" rootfs/usr/share/doc/arkepass-rev/COPYING.crengine-ng
+if [ -f "$work/font_license" ]; then
+    install -m 0644 "$work/font_license" rootfs/usr/share/doc/arkepass-rev/COPYING.SourceHanSans
+fi
+if [ -f "$fw_root/fonts/SourceHanSansSC-Regular.otf" ]; then
+    install -D -m 0644 "$fw_root/fonts/SourceHanSansSC-Regular.otf" \
+        rootfs/usr/share/fonts/epass/SourceHanSansSC-Regular.otf
+    chown 0:0 rootfs/usr/share/fonts/epass/SourceHanSansSC-Regular.otf
+    printf 'Installed unified system body font (/usr/share/fonts/epass/SourceHanSansSC-Regular.otf)\n'
+fi
 if [ -f "$work/launcher_copying" ]; then
     install -m 0644 "$work/launcher_copying" rootfs/usr/share/doc/arkepass-rev/COPYING.launcher
 fi
@@ -330,6 +339,7 @@ for staged in "$stage"/*; do
     chown -R 0:0 "$application"
     case "$executable" in
         sonix_music-v*)
+            test ! -e "$application/font.otf"
             test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["name"])' "$staged/appconfig.json")" = "音乐播放器"
             ln -sf "/app/$executable/$executable" rootfs/usr/bin/passport-music
             ;;
@@ -388,6 +398,9 @@ fi
             root / "apps" / "applications" / "ebook_reader" / "vendor" / "crengine-ng" / "LICENSE",
             work / "crengine_license",
         )
+        font_lic = root / "apps" / "applications" / "sonix_music" / "LICENSE.font"
+        if font_lic.is_file():
+            shutil.copy2(font_lic, work / "font_license")
         copying = root / "launcher" / "COPYING"
         if copying.is_file():
             shutil.copy2(copying, work / "launcher_copying")
